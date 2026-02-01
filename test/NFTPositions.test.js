@@ -50,7 +50,7 @@ describe("NFT-Based Tick Lending Protocol", function () {
 
     // Setup protocol liquidity
     await tokenB.approve(await lending.getAddress(), toWei(10000000));
-    await lending.addProtocolLiquidity(await tokenB.getAddress(), toWei(1000000));
+    await lending.supply(toWei(1000000));
 
     // Distribute tokens to users
     await tokenA.transfer(user1.address, toWei(100));
@@ -66,7 +66,7 @@ describe("NFT-Based Tick Lending Protocol", function () {
       const depositAmount = toWei(10);
       await tokenA.connect(user1).approve(await lending.getAddress(), depositAmount);
       
-      const tx = await lending.connect(user1).createPosition(depositAmount);
+      const tx = await lending.connect(user1).mint(depositAmount);
       const receipt = await tx.wait();
       
       // Check NFT was minted
@@ -88,15 +88,15 @@ describe("NFT-Based Tick Lending Protocol", function () {
       
       // Position 1
       await tokenA.connect(user1).approve(await lending.getAddress(), toWei(10));
-      await lending.connect(user1).createPosition(toWei(10));
+      await lending.connect(user1).mint(toWei(10));
       
       // Position 2
       await tokenA.connect(user1).approve(await lending.getAddress(), toWei(5));
-      await lending.connect(user1).createPosition(toWei(5));
+      await lending.connect(user1).mint(toWei(5));
       
       // Position 3
       await tokenA.connect(user1).approve(await lending.getAddress(), toWei(15));
-      await lending.connect(user1).createPosition(toWei(15));
+      await lending.connect(user1).mint(toWei(15));
       
       const balance = await positionNFT.balanceOf(user1.address);
       expect(balance).to.equal(3n);
@@ -117,7 +117,7 @@ describe("NFT-Based Tick Lending Protocol", function () {
     it("Should allow transferring position NFT", async function () {
       // User1 creates position
       await tokenA.connect(user1).approve(await lending.getAddress(), toWei(10));
-      await lending.connect(user1).createPosition(toWei(10));
+      await lending.connect(user1).mint(toWei(10));
       
       const tokenId = 1n;
       
@@ -136,7 +136,7 @@ describe("NFT-Based Tick Lending Protocol", function () {
     it("Should allow new owner to manage transferred position", async function () {
       // User1 creates position and borrows
       await tokenA.connect(user1).approve(await lending.getAddress(), toWei(10));
-      await lending.connect(user1).createPosition(toWei(10));
+      await lending.connect(user1).mint(toWei(10));
       
       const tokenId = 1n;
       await lending.connect(user1).borrow(tokenId, toWei(5000));
@@ -168,7 +168,7 @@ describe("NFT-Based Tick Lending Protocol", function () {
       
       // 1. Create position (mints NFT)
       await tokenA.connect(user1).approve(await lending.getAddress(), toWei(10));
-      const tx = await lending.connect(user1).createPosition(toWei(10));
+      const tx = await lending.connect(user1).mint(toWei(10));
       
       const tokenId = 1n;
       console.log("   1. Position created - NFT #", tokenId, "minted");
@@ -193,14 +193,14 @@ describe("NFT-Based Tick Lending Protocol", function () {
       console.log("      Remaining debt:", fromWei(position.debtAmount));
       
       // 4. Withdraw collateral
-      await lending.connect(user1).withdraw(tokenId, toWei(10));
+      await lending.connect(user1).redeem(tokenId, toWei(10));
       
       position = await lending.getPosition(tokenId);
       console.log("\n   4. Withdrew all collateral");
       console.log("      Remaining collateral:", fromWei(position.collateralAmount));
       
       // 5. Close position (burn NFT)
-      await lending.connect(user1).closePosition(tokenId);
+      await lending.connect(user1).burn(tokenId);
       
       // NFT should be burned
       const balance = await positionNFT.balanceOf(user1.address);
@@ -220,13 +220,13 @@ describe("NFT-Based Tick Lending Protocol", function () {
       
       // User1 creates 2 positions
       await tokenA.connect(user1).approve(await lending.getAddress(), toWei(20));
-      await lending.connect(user1).createPosition(toWei(10));
-      await lending.connect(user1).createPosition(toWei(10));
+      await lending.connect(user1).mint(toWei(10));
+      await lending.connect(user1).mint(toWei(10));
       
       // User2 creates 2 positions
       await tokenA.connect(user2).approve(await lending.getAddress(), toWei(20));
-      await lending.connect(user2).createPosition(toWei(8));
-      await lending.connect(user2).createPosition(toWei(12));
+      await lending.connect(user2).mint(toWei(8));
+      await lending.connect(user2).mint(toWei(12));
       
       const user1Balance = await positionNFT.balanceOf(user1.address);
       const user2Balance = await positionNFT.balanceOf(user2.address);
