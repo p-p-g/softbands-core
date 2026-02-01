@@ -61,30 +61,36 @@ contract TickLendingProtocol {
      * @param debtAmount Total debt owed (using fixed BORROW_TOKEN)
      * @param tickLower Lower tick (at FULL_COLLATERAL_THRESHOLD health - ratio 1.0)
      * @param tickUpper Upper tick (at SOFT_LIQUIDATION_THRESHOLD health - ratio ~1.43)
+     * @param collateralPerTick Amount of collateral distributed per tick
      */
     struct Position {
         uint256 collateralAmount;
         uint256 debtAmount;
         int24 tickLower;    // Tick at FULL_COLLATERAL_THRESHOLD health
         int24 tickUpper;    // Tick at SOFT_LIQUIDATION_THRESHOLD health
+        uint128 collateralPerTick; // Collateral amount per tick
     }
     
     /**
-     * @notice Tick data tracking liquidity
-     * @param liquidityNet Net liquidity change when crossing this tick
+     * @notice Tick data tracking token reserves for soft liquidation
+     * @param collateralAmount Amount of COLLATERAL_TOKEN at this tick
+     * @param debtAmount Amount of BORROW_TOKEN (debt) at this tick
      */
     struct TickInfo {
-        int128 liquidityNet;
+        uint128 collateralAmount;  // Collateral tokens at this tick
+        uint128 debtAmount;        // Debt tokens at this tick
     }
     
     /**
      * @notice Global protocol state
      * @param currentTick Current price tick of the protocol
      * @param activeLiquidity Total liquidity active at current tick
+     * @param lastPrice Price ratio at last rebalance (borrowPrice / collateralPrice in scaled units)
      */
     struct State {
         int24 currentTick;
         uint128 activeLiquidity;
+        uint256 lastPrice;  // Price at last rebalance
     }
     
     // ============ State Variables ============
@@ -175,11 +181,20 @@ contract TickLendingProtocol {
         emit PositionCreated(tokenId, msg.sender, COLLATERAL_TOKEN, amount);
     }
     
+    function removeSpreadedCalateral(Position memory position) internal{
+        _updateTickLiquidity(position.tickLower, position.tickUpper, position.collateralPerTick, false);
+    }
+
+    function addSpreadedCalateral(Position memory position) internal {
+        _updateTickLiquidity(position.tickLower, position.tickUpper, position.collateralPerTick, true);
+    }
+
     /**
      * @notice Borrow BORROW_TOKEN against NFT position collateral
      * @param tokenId The position NFT ID
      * @param amount The amount of BORROW_TOKEN to borrow
      */
+
     function borrow(uint256 tokenId, uint256 amount) external {
         require(positionNFT.ownerOf(tokenId) == msg.sender, "Not position owner");
         require(amount > 0, "Amount must be greater than 0");
@@ -188,6 +203,7 @@ contract TickLendingProtocol {
         
         Position storage position = positions[tokenId];
         require(position.collateralAmount > 0, "No collateral deposited");
+        // TODO: check if we not in soft liqudation
         
         // Calculate maximum borrowable amount
 
@@ -198,29 +214,28 @@ contract TickLendingProtocol {
         uint256 maxBorrow = (collateralValue * COLLATERAL_FACTOR) / BASIS_POINTS;
         uint256 maxBorrowTokens = (maxBorrow * PRICE_PRECISION) / oracle.getPrice(BORROW_TOKEN);
         
+        
         uint256 newDebt = position.debtAmount + amount;
         require(newDebt <= maxBorrowTokens, "Exceeds collateral factor");
         
-        // Calculate tick range based on position's actual debt/collateral
+        if (position.debtAmount != 0) {
+            removeSpreadedCalateral(position); 
+        }
+    
+        position.debtAmount = newDebt;
         (int24 tickLower, int24 tickUpper) = _calculateTickRange(
             position.collateralAmount,
-            newDebt
+            position.debtAmount
         );
-        
-        // If first borrow, initialize tick range
-        if (position.debtAmount == 0) {
-            position.tickLower = tickLower;
-            position.tickUpper = tickUpper;
-            
-                // Update tick liquidity
-            _updateTickLiquidity(tickLower, tickUpper, uint128(position.collateralAmount), true);
-        }
-        
-        position.debtAmount = newDebt;
+        require(tickUpper < state.currentTick, "current_tick entered safe lq zone. Unsupported yet");
+        position.tickLower = tickLower;
+        position.tickUpper = tickUpper;
+        position.collateralPerTick = uint128(position.collateralAmount) / uint128(uint24(tickUpper - tickLower));
+        addSpreadedCalateral(position);
+
+
         liquidityPool[BORROW_TOKEN] -= amount;
-        
         require(IERC20(BORROW_TOKEN).transfer(msg.sender, amount), "Transfer failed");
-        
         emit Borrowed(tokenId, BORROW_TOKEN, amount, tickLower, tickUpper);
     }
     
@@ -238,22 +253,34 @@ contract TickLendingProtocol {
         if (amount >= position.debtAmount) {
             amount = position.debtAmount;
         }
-        
         require(amount > 0, "Amount must be greater than 0");
-        
+
         require(
             IERC20(BORROW_TOKEN).transferFrom(msg.sender, address(this), amount),
             "Transfer failed"
         );
-        
+
+        require(position.tickUpper < state.currentTick, "current_tick entered safe lq zone. Unsupported yet");
+
+        uint256 newDebt = position.debtAmount - amount;
         position.debtAmount -= amount;
         liquidityPool[BORROW_TOKEN] += amount;
-        
-        // If fully repaid, clear tick liquidity
+
+        removeSpreadedCalateral(position);
         if (position.debtAmount == 0) {
-            _updateTickLiquidity(position.tickLower, position.tickUpper, uint128(position.collateralAmount), false);
             position.tickLower = 0;
             position.tickUpper = 0;
+            position.collateralPerTick = 0;
+        } else {
+            (int24 tickLower, int24 tickUpper) = _calculateTickRange(
+                position.collateralAmount,
+                position.debtAmount
+            );
+
+            position.tickLower = tickLower;
+            position.tickLower = tickUpper;
+            position.collateralPerTick = uint128(position.collateralAmount) / uint128(uint24(tickUpper - tickLower));
+            addSpreadedCalateral(position);
         }
         
         emit Repaid(tokenId, BORROW_TOKEN, amount);
@@ -318,17 +345,14 @@ contract TickLendingProtocol {
     
     /**
      * @notice Rebalance protocol state based on current oracle price
-     * @dev Iterates through ticks from old currentTick to new currentTick
-     *      accumulating liquidityNet to update activeLiquidity
+     * @dev Swaps collateral for debt or vice versa when crossing ticks
      */
     function rebalance() external {
         // Get current price from oracle
         uint256 collateralPrice = oracle.getPrice(COLLATERAL_TOKEN);
         uint256 borrowPrice = oracle.getPrice(BORROW_TOKEN);
         
-        // Calculate current ratio: debt/collateral in terms of token amounts
-        // For protocol-wide ratio, we use the price ratio
-        // ratio = borrowPrice / collateralPrice (how much borrow per unit collateral)
+        // Calculate current ratio: borrowPrice / collateralPrice
         uint256 currentRatio = (borrowPrice * TickMath.ZERO_TICK_SCALED_RATIO) / collateralPrice;
         
         // Get new tick from current ratio
@@ -341,24 +365,35 @@ contract TickLendingProtocol {
             return; // No change needed
         }
         
-        // Start with current active liquidity
-        int128 newActiveLiquidity = int128(state.activeLiquidity);
-        
         if (newCurrentTick > oldTick) {
-            // Price moved up: iterate from old to new tick, accumulate liquidityNet
+            // Price moved UP: sell collateral for borrow tokens (soft liquidation)
             for (int24 tick = oldTick; tick < newCurrentTick; tick++) {
-                newActiveLiquidity += ticks[tick].liquidityNet;
+                uint128 collateralToSell = ticks[tick].collateralAmount;
+                if (collateralToSell > 0) {
+                    // TODO: Swap collateralToSell for borrow tokens at current price
+                    // uint128 debtReceived = swap(collateralToSell);
+                    // ticks[tick].collateralAmount -= collateralToSell;
+                    // ticks[tick].debtAmount += debtReceived;
+                }
             }
         } else {
-            // Price moved down: iterate from new to old tick (backwards)
+            // Price moved DOWN: buy back collateral by selling debt tokens
             for (int24 tick = newCurrentTick; tick < oldTick; tick++) {
-                newActiveLiquidity -= ticks[tick].liquidityNet;
+                uint128 debtToSell = ticks[tick].debtAmount;
+                if (debtToSell > 0) {
+                    // TODO: Swap debt tokens for collateral at current price
+                    // uint128 collateralReceived = swap(debtToSell);
+                    // ticks[tick].debtAmount -= debtToSell;
+                    // ticks[tick].collateralAmount += collateralReceived;
+                }
             }
         }
         
         // Update state
         state.currentTick = newCurrentTick;
-        state.activeLiquidity = uint128(newActiveLiquidity);
+        state.lastPrice = currentRatio;  // Store price at rebalance
+        // activeLiquidity can be calculated from total collateral at current tick
+        state.activeLiquidity = ticks[newCurrentTick].collateralAmount;
     }
     
     // ============ Internal Functions ============
@@ -465,32 +500,34 @@ contract TickLendingProtocol {
     }
     
     /**
-     * @notice Update tick liquidity when position is created/closed
-     * @dev Only updates liquidityNet at boundary ticks
-     *      Position stores its own ticks, so we don't need to track "is tick used"
-     * @param tickLower Lower tick
-     * @param tickUpper Upper tick
-     * @param liquidity Amount of liquidity
+     * @notice Update tick token reserves when position is created/closed
+     * @dev Distributes collateral evenly across tick range for gradual liquidation
+     * @param tickLower Lower tick (healthy position - full collateral)
+     * @param tickUpper Upper tick (liquidation threshold - collateral starts converting to debt)
+     * @param collateralAmount Amount of collateral to distribute
      * @param add True to add, false to remove
      */
     function _updateTickLiquidity(
         int24 tickLower,
         int24 tickUpper,
-        uint128 liquidity,
+        uint128 collateralAmount,
         bool add
     ) internal {
-        // Update lower tick: add liquidity when crossing upward
-        if (add) {
-            ticks[tickLower].liquidityNet += int128(liquidity);
-        } else {
-            ticks[tickLower].liquidityNet -= int128(liquidity);
-        }
+        // Calculate number of ticks in range
+        uint24 tickRange = uint24(tickUpper - tickLower);
+        require(tickRange > 0, "Invalid tick range");
         
-        // Update upper tick: remove liquidity when crossing upward
-        if (add) {
-            ticks[tickUpper].liquidityNet -= int128(liquidity);
-        } else {
-            ticks[tickUpper].liquidityNet += int128(liquidity);
+        // Distribute collateral evenly across the range
+        // When crossing each tick upward (price up), sell collateral for debt repayment
+        uint128 collateralPerTick = collateralAmount / uint128(tickRange);
+        
+        // Distribute collateral across all ticks in range
+        for (int24 tick = tickLower; tick <= tickUpper; tick++) {
+            if (add) {
+                ticks[tick].collateralAmount += collateralPerTick;
+            } else {
+                ticks[tick].collateralAmount -= collateralPerTick;
+            }
         }
     }
     
