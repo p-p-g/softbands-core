@@ -176,7 +176,33 @@ contract TickLendingProtocol {
             "Transfer failed"
         );
         
-        position.collateralAmount += amount;
+        // If position has debt, need to update tick range with new collateral amount
+        if (position.debtAmount > 0) {
+            // Remove old spreaded collateral from ticks
+            removeSpreadedCalateral(position);
+            
+            // Update collateral amount
+            position.collateralAmount += amount;
+            
+            // Recalculate tick range with new collateral
+            (int24 tickLower, int24 tickUpper) = _calculateTickRange(
+                position.collateralAmount,
+                position.debtAmount
+            );
+            
+            require(tickUpper < state.currentTick, "current_tick entered safe lq zone. Unsupported yet");
+            
+            // Update position with new tick range
+            position.tickLower = tickLower;
+            position.tickUpper = tickUpper;
+            position.collateralPerTick = uint128(position.collateralAmount) / uint128(uint24(tickUpper - tickLower));
+            
+            // Add updated spreaded collateral to ticks
+            addSpreadedCalateral(position);
+        } else {
+            // No debt, just add collateral
+            position.collateralAmount += amount;
+        }
         
         emit PositionCreated(tokenId, msg.sender, COLLATERAL_TOKEN, amount);
     }
