@@ -158,6 +158,44 @@ contract TickLendingProtocol {
         
         emit PositionCreated(tokenId, msg.sender, COLLATERAL_TOKEN, amount);
     }
+
+    function _destructPosition(uint256 tokenId) internal {
+        require(positionNFT.ownerOf(tokenId) == msg.sender, "Not position owner");
+        Position storage position = positions[tokenId];
+        
+        if (position.collateralAmount > 0 && position.debtAmount > 0){
+            require(position.tickUpper < state.currentTick);
+            removeSpreadedCollateral(position);
+        }
+        // emit PositionConstructed(tokenId, msg.sender, COLLATERAL_TOKEN, amount);
+    }
+
+    function _constructPosition(uint256 collateralAmount, uint256 debtAmount) internal returns (Position memory position) {
+        // Position memory position = Position();
+        // check if it сollaterla is enough
+
+        position.collateralAmount = collateralAmount;
+        position.debtAmount = debtAmount;
+
+        uint256 collateralValue = _getTokenValue(COLLATERAL_TOKEN, position.collateralAmount);
+        uint256 maxBorrow = (collateralValue * COLLATERAL_FACTOR) / BASIS_POINTS;
+        uint256 maxBorrowTokens = (maxBorrow * PRICE_PRECISION) / oracle.getPrice(BORROW_TOKEN);
+        require(debtAmount <= maxBorrowTokens, "Exceeds collateral factor");
+        if (position.collateralAmount > 0 && position.debtAmount > 0){
+            (int24 tickLower, int24 tickUpper) = _calculateTickRange(
+                    position.collateralAmount,
+                    position.debtAmount
+            );
+            require(tickUpper < state.currentTick, "current_tick entered safe lq zone. Unsupported yet");
+
+            // Update position with new tick range
+            position.tickLower = tickLower;
+            position.tickUpper = tickUpper;
+            position.collateralPerTick = uint128(position.collateralAmount) / uint128(uint24(tickUpper - tickLower));
+            addSpreadedCollateral(position);
+        }
+        // emit PositionConstructed(tokenId, msg.sender, COLLATERAL_TOKEN, amount);
+    }
     
     /**
      * @notice Deposit more collateral to existing position
@@ -169,49 +207,49 @@ contract TickLendingProtocol {
         require(amount > 0, "Amount must be greater than 0");
         
         Position storage position = positions[tokenId];
-        require(position.collateralAmount > 0, "Position doesn't exist");
-        
         require(
             IERC20(COLLATERAL_TOKEN).transferFrom(msg.sender, address(this), amount),
             "Transfer failed"
         );
+        _destructPosition(tokenId);
+        positions[tokenId] = _constructPosition(position.collateralAmount + amount, position.debtAmount);
         
-        // If position has debt, need to update tick range with new collateral amount
-        if (position.debtAmount > 0) {
-            // Remove old spreaded collateral from ticks
-            removeSpreadedCalateral(position);
+        // // If position has debt, need to update tick range with new collateral amount
+        // if (position.debtAmount > 0) {
+        //     // Remove old spreaded collateral from ticks
+        //     removeSpreadedCollateral(position);
             
-            // Update collateral amount
-            position.collateralAmount += amount;
+        //     // Update collateral amount
+        //     position.collateralAmount += amount;
             
-            // Recalculate tick range with new collateral
-            (int24 tickLower, int24 tickUpper) = _calculateTickRange(
-                position.collateralAmount,
-                position.debtAmount
-            );
+        //     // Recalculate tick range with new collateral
+        //     (int24 tickLower, int24 tickUpper) = _calculateTickRange(
+        //         position.collateralAmount,
+        //         position.debtAmount
+        //     );
             
-            require(tickUpper < state.currentTick, "current_tick entered safe lq zone. Unsupported yet");
+        //     require(tickUpper < state.currentTick, "current_tick entered safe lq zone. Unsupported yet");
             
-            // Update position with new tick range
-            position.tickLower = tickLower;
-            position.tickUpper = tickUpper;
-            position.collateralPerTick = uint128(position.collateralAmount) / uint128(uint24(tickUpper - tickLower));
+        //     // Update position with new tick range
+        //     position.tickLower = tickLower;
+        //     position.tickUpper = tickUpper;
+        //     position.collateralPerTick = uint128(position.collateralAmount) / uint128(uint24(tickUpper - tickLower));
             
-            // Add updated spreaded collateral to ticks
-            addSpreadedCalateral(position);
-        } else {
-            // No debt, just add collateral
-            position.collateralAmount += amount;
-        }
+        //     // Add updated spreaded collateral to ticks
+        //     addSpreadedCollateral(position);
+        // } else {
+        //     // No debt, just add collateral
+        //     position.collateralAmount += amount;
+        // }
         
         emit PositionCreated(tokenId, msg.sender, COLLATERAL_TOKEN, amount);
     }
     
-    function removeSpreadedCalateral(Position memory position) internal{
+    function removeSpreadedCollateral(Position memory position) internal{
         _updateTickLiquidity(position.tickLower, position.tickUpper, position.collateralPerTick, false);
     }
 
-    function addSpreadedCalateral(Position memory position) internal {
+    function addSpreadedCollateral(Position memory position) internal {
         _updateTickLiquidity(position.tickLower, position.tickUpper, position.collateralPerTick, true);
     }
 
@@ -224,43 +262,42 @@ contract TickLendingProtocol {
     function borrow(uint256 tokenId, uint256 amount) external {
         require(positionNFT.ownerOf(tokenId) == msg.sender, "Not position owner");
         require(amount > 0, "Amount must be greater than 0");
-        require(oracle.hasPriceSet(BORROW_TOKEN), "Borrow token price not set");
-        require(liquidityPool[BORROW_TOKEN] >= amount, "Insufficient protocol liquidity");
-        
+        // require(oracle.hasPriceSet(BORROW_TOKEN), "Borrow token price not set");
+        // require(liquidityPool[BORROW_TOKEN] >= amount, "Insufficient protocol liquidity");
+
         Position storage position = positions[tokenId];
-        require(position.collateralAmount > 0, "No collateral deposited");
-        // TODO: check if we not in soft liqudation
-        
-        // Calculate maximum borrowable amount
-
-
-        uint256 collateralValue = _getTokenValue(COLLATERAL_TOKEN, position.collateralAmount);
-        uint256 maxBorrow = (collateralValue * COLLATERAL_FACTOR) / BASIS_POINTS;
-        uint256 maxBorrowTokens = (maxBorrow * PRICE_PRECISION) / oracle.getPrice(BORROW_TOKEN);
-        
-        
-        uint256 newDebt = position.debtAmount + amount;
-        require(newDebt <= maxBorrowTokens, "Exceeds collateral factor");
-        
-        if (position.debtAmount != 0) {
-            removeSpreadedCalateral(position); 
-        }
-    
-        position.debtAmount = newDebt;
-        (int24 tickLower, int24 tickUpper) = _calculateTickRange(
-            position.collateralAmount,
-            position.debtAmount
-        );
-        require(tickUpper < state.currentTick, "current_tick entered safe lq zone. Unsupported yet");
-        position.tickLower = tickLower;
-        position.tickUpper = tickUpper;
-        position.collateralPerTick = uint128(position.collateralAmount) / uint128(uint24(tickUpper - tickLower));
-        addSpreadedCalateral(position);
-
-
-        liquidityPool[BORROW_TOKEN] -= amount;
         require(IERC20(BORROW_TOKEN).transfer(msg.sender, amount), "Transfer failed");
-        emit Borrowed(tokenId, BORROW_TOKEN, amount, tickLower, tickUpper);
+        _destructPosition(tokenId);
+        positions[tokenId] = _constructPosition(position.collateralAmount, position.debtAmount + amount);
+
+
+        // uint256 collateralValue = _getTokenValue(COLLATERAL_TOKEN, position.collateralAmount);
+        // uint256 maxBorrow = (collateralValue * COLLATERAL_FACTOR) / BASIS_POINTS;
+        // uint256 maxBorrowTokens = (maxBorrow * PRICE_PRECISION) / oracle.getPrice(BORROW_TOKEN);
+        
+        
+        // uint256 newDebt = position.debtAmount + amount;
+        // require(newDebt <= maxBorrowTokens, "Exceeds collateral factor");
+        
+        // if (position.debtAmount != 0) {
+        //     removeSpreadedCollateral(position); 
+        // }
+    
+        // position.debtAmount = newDebt;
+        // (int24 tickLower, int24 tickUpper) = _calculateTickRange(
+        //     position.collateralAmount,
+        //     position.debtAmount
+        // );
+        // require(tickUpper < state.currentTick, "current_tick entered safe lq zone. Unsupported yet");
+        // position.tickLower = tickLower;
+        // position.tickUpper = tickUpper;
+        // position.collateralPerTick = uint128(position.collateralAmount) / uint128(uint24(tickUpper - tickLower));
+        // addSpreadedCollateral(position);
+
+
+        // liquidityPool[BORROW_TOKEN] -= amount;
+        // require(IERC20(BORROW_TOKEN).transfer(msg.sender, amount), "Transfer failed");
+        emit Borrowed(tokenId, BORROW_TOKEN, amount, 0, 0);
     }
     
     /**
@@ -270,7 +307,6 @@ contract TickLendingProtocol {
      */
     function repay(uint256 tokenId, uint256 amount) external {
         require(positionNFT.ownerOf(tokenId) == msg.sender, "Not position owner");
-        
         Position storage position = positions[tokenId];
         require(position.debtAmount > 0, "No debt to repay");
         
@@ -278,34 +314,35 @@ contract TickLendingProtocol {
             amount = position.debtAmount;
         }
         require(amount > 0, "Amount must be greater than 0");
-
         require(
             IERC20(BORROW_TOKEN).transferFrom(msg.sender, address(this), amount),
             "Transfer failed"
         );
+        _destructPosition(tokenId);
+        positions[tokenId] = _constructPosition(position.collateralAmount, position.debtAmount - amount);
 
-        require(position.tickUpper < state.currentTick, "current_tick entered safe lq zone. Unsupported yet");
+        // require(position.tickUpper < state.currentTick, "current_tick entered safe lq zone. Unsupported yet");
 
-        uint256 newDebt = position.debtAmount - amount;
-        position.debtAmount -= amount;
-        liquidityPool[BORROW_TOKEN] += amount;
+        // uint256 newDebt = position.debtAmount - amount;
+        // position.debtAmount -= amount;
+        // liquidityPool[BORROW_TOKEN] += amount;
 
-        removeSpreadedCalateral(position);
-        if (position.debtAmount == 0) {
-            position.tickLower = 0;
-            position.tickUpper = 0;
-            position.collateralPerTick = 0;
-        } else {
-            (int24 tickLower, int24 tickUpper) = _calculateTickRange(
-                position.collateralAmount,
-                position.debtAmount
-            );
+        // removeSpreadedCollateral(position);
+        // if (position.debtAmount == 0) {
+        //     position.tickLower = 0;
+        //     position.tickUpper = 0;
+        //     position.collateralPerTick = 0;
+        // } else {
+        //     (int24 tickLower, int24 tickUpper) = _calculateTickRange(
+        //         position.collateralAmount,
+        //         position.debtAmount
+        //     );
 
-            position.tickLower = tickLower;
-            position.tickLower = tickUpper;
-            position.collateralPerTick = uint128(position.collateralAmount) / uint128(uint24(tickUpper - tickLower));
-            addSpreadedCalateral(position);
-        }
+        //     position.tickLower = tickLower;
+        //     position.tickLower = tickUpper;
+        //     position.collateralPerTick = uint128(position.collateralAmount) / uint128(uint24(tickUpper - tickLower));
+        //     addSpreadedCollateral(position);
+        // }
         
         emit Repaid(tokenId, BORROW_TOKEN, amount);
     }
@@ -322,30 +359,31 @@ contract TickLendingProtocol {
         require(position.collateralAmount > 0, "No collateral to withdraw");
         require(position.collateralAmount >= amount, "Insufficient collateral");
 
-        uint256 newCalateral = position.collateralAmount - amount;
-        uint256 newCollateralValue = _getTokenValue(COLLATERAL_TOKEN, newCalateral);
-        uint256 newMaxBorrow = (newCollateralValue * COLLATERAL_FACTOR) / BASIS_POINTS;
-        uint256 newMaxBorrowTokens = (newMaxBorrow * PRICE_PRECISION) / oracle.getPrice(BORROW_TOKEN);
+        // uint256 newCollateral = position.collateralAmount - amount;
+        // uint256 newCollateralValue = _getTokenValue(COLLATERAL_TOKEN, newCollateral);
+        // uint256 newMaxBorrow = (newCollateralValue * COLLATERAL_FACTOR) / BASIS_POINTS;
+        // uint256 newMaxBorrowTokens = (newMaxBorrow * PRICE_PRECISION) / oracle.getPrice(BORROW_TOKEN);
 
-        require(newMaxBorrowTokens >= position.debtAmount, "Not enough calateral will left"); 
-        position.collateralAmount -= amount;
-        if (position.debtAmount != 0) {
-            removeSpreadedCalateral(position);
-            if (position.collateralAmount != 0){
-                (int24 tickLower, int24 tickUpper) = _calculateTickRange(
-                    position.collateralAmount,
-                    position.debtAmount
-                );
-                require(tickUpper < state.currentTick);
-                position.tickLower = tickLower;
-                position.tickLower = tickUpper;
-                position.collateralPerTick = uint128(position.collateralAmount) / uint128(uint24(tickUpper - tickLower));
-                addSpreadedCalateral(position);
-            }
-        }
+        // require(newMaxBorrowTokens >= position.debtAmount, "Not enough collateral will left"); 
+        // position.collateralAmount -= amount;
+        // if (position.debtAmount != 0) {
+        //     removeSpreadedCollateral(position);
+        //     if (position.collateralAmount != 0){
+        //         (int24 tickLower, int24 tickUpper) = _calculateTickRange(
+        //             position.collateralAmount,
+        //             position.debtAmount
+        //         );
+        //         require(tickUpper < state.currentTick);
+        //         position.tickLower = tickLower;
+        //         position.tickLower = tickUpper;
+        //         position.collateralPerTick = uint128(position.collateralAmount) / uint128(uint24(tickUpper - tickLower));
+        //         addSpreadedCollateral(position);
+        //     }
+        // }
         
         require(IERC20(COLLATERAL_TOKEN).transfer(msg.sender, amount), "Transfer failed");
-        
+        _destructPosition(tokenId);
+        positions[tokenId] = _constructPosition(position.collateralAmount - amount, position.debtAmount);
         emit Withdrawn(tokenId, COLLATERAL_TOKEN, amount);
     }
     
