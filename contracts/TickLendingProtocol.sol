@@ -545,6 +545,8 @@ contract TickLendingProtocol {
         tickUpper = int24(tick1);
     }
     
+
+
     /**
      * @notice Update tick token reserves when position is created/closed
      * @dev Distributes collateral evenly across tick range for gradual liquidation
