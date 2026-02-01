@@ -207,8 +207,6 @@ contract TickLendingProtocol {
         
         // Calculate maximum borrowable amount
 
-        // (uint256 currVirtDebt, uint256 currVirtCollateral) =  _calculateCurrentPositionValue(tokenId);
-        //  require(position.collateralAmount > 0, "No collateral deposited");
 
         uint256 collateralValue = _getTokenValue(COLLATERAL_TOKEN, position.collateralAmount);
         uint256 maxBorrow = (collateralValue * COLLATERAL_FACTOR) / BASIS_POINTS;
@@ -297,9 +295,28 @@ contract TickLendingProtocol {
         Position storage position = positions[tokenId];
         require(position.collateralAmount > 0, "No collateral to withdraw");
         require(position.collateralAmount >= amount, "Insufficient collateral");
-        require(position.debtAmount == 0, "Must repay debt first");
-        
+
+        uint256 newCalateral = position.collateralAmount - amount;
+        uint256 newCollateralValue = _getTokenValue(COLLATERAL_TOKEN, newCalateral);
+        uint256 newMaxBorrow = (newCollateralValue * COLLATERAL_FACTOR) / BASIS_POINTS;
+        uint256 newMaxBorrowTokens = (newMaxBorrow * PRICE_PRECISION) / oracle.getPrice(BORROW_TOKEN);
+
+        require(newMaxBorrowTokens >= position.debtAmount, "Not enough calateral will left"); 
         position.collateralAmount -= amount;
+        if (position.debtAmount != 0) {
+            removeSpreadedCalateral(position);
+            if (position.collateralAmount != 0){
+                (int24 tickLower, int24 tickUpper) = _calculateTickRange(
+                    position.collateralAmount,
+                    position.debtAmount
+                );
+                require(tickUpper < state.currentTick);
+                position.tickLower = tickLower;
+                position.tickLower = tickUpper;
+                position.collateralPerTick = uint128(position.collateralAmount) / uint128(uint24(tickUpper - tickLower));
+                addSpreadedCalateral(position);
+            }
+        }
         
         require(IERC20(COLLATERAL_TOKEN).transfer(msg.sender, amount), "Transfer failed");
         
@@ -398,52 +415,55 @@ contract TickLendingProtocol {
     
     // ============ Internal Functions ============
 
-    /**
-     * @notice Calculate current position value considering soft liquidation
-     * @dev Uses current market price from oracle, not position's debt/collateral
-     * @param tokenId The position NFT ID
-     * @return currentDebt Remaining debt after soft liquidation
-     * @return currentCollateral Remaining collateral after soft liquidation
-     */
-    function _calculateCurrentPositionValue(uint256 tokenId) 
-        internal 
-        view 
-        returns (uint256 currentDebt, uint256 currentCollateral) 
-    {
-        Position memory position = positions[tokenId];
-        
-        if (position.debtAmount == 0) {
-            return (0, position.collateralAmount);
-        }
-        
-        // Get current market price ratio from oracle
-        uint256 collateralPrice = oracle.getPrice(COLLATERAL_TOKEN);
-        uint256 borrowPrice = oracle.getPrice(BORROW_TOKEN);
-        uint256 currentRatio = (borrowPrice * TickMath.ZERO_TICK_SCALED_RATIO) / collateralPrice;
+    // /**
+    //  * @notice Calculate current position value considering soft liquidation
+    //  * @dev Uses current market price from oracle, not position's debt/collateral
+    //  * @param tokenId The position NFT ID
+    //  * @return currentDebt Remaining debt after soft liquidation
+    //  * @return currentCollateral Remaining collateral after soft liquidation
+    //  */
+    // function _calculateCurrentPositionValueDONTUSETHATISWRONG(uint256 tokenId) 
+    //     internal 
+    //     view 
+    //     returns (uint256 currentDebt, uint256 currentCollateral) 
+    // {
 
-        // Get tick boundary ratios
-        uint256 ratioAtLower = TickMath.getRatioAtTick(position.tickLower);
-        uint256 ratioAtUpper = TickMath.getRatioAtTick(position.tickUpper + 1);
 
-        if (currentRatio < ratioAtLower) {
-            // Market price healthy: full position remains
-            return (position.debtAmount, position.collateralAmount);
-        } else if (currentRatio > ratioAtUpper) {
-            // Market price above range: fully liquidated
-            return (0, 0);
-        } else {
-            // Market price in soft liquidation range
-            uint256 rangeSize = ratioAtUpper - ratioAtLower;
-            uint256 progress = currentRatio - ratioAtLower;
-            uint256 liquidatedPortion = (progress * PRICE_PRECISION) / rangeSize;
-            uint256 remainingPortion = PRICE_PRECISION - liquidatedPortion;
+    //     Position memory position = positions[tokenId];
+        
+    //     if (position.debtAmount == 0) {
+    //         return (0, position.collateralAmount);
+    //     }
+        
+    //     // Get current market price ratio from oracle
+    //     uint256 collateralPrice = oracle.getPrice(COLLATERAL_TOKEN);
+    //     uint256 borrowPrice = oracle.getPrice(BORROW_TOKEN);
+    //     uint256 currentRatio = (borrowPrice * TickMath.ZERO_TICK_SCALED_RATIO) / collateralPrice;
+
+    //     // Get tick boundary ratios
+    //     uint256 ratioAtLower = TickMath.getRatioAtTick(position.tickLower);
+    //     uint256 ratioAtUpper = TickMath.getRatioAtTick(position.tickUpper + 1);
+
+    //     if (currentRatio < ratioAtLower) {
+    //         // Market price healthy: full position remains
+    //         return (position.debtAmount, position.collateralAmount);
+    //     } else if (currentRatio > ratioAtUpper) {
+    //         // Market price above range: fully liquidated
+    //         return (0, 0);
+    //     } else {
+    //         // THIS PART IS WRONG (VERY WRONG)
+    //         // Market price in soft liquidation range
+    //         uint256 rangeSize = ratioAtUpper - ratioAtLower;
+    //         uint256 progress = currentRatio - ratioAtLower;
+    //         uint256 liquidatedPortion = (progress * PRICE_PRECISION) / rangeSize;
+    //         uint256 remainingPortion = PRICE_PRECISION - liquidatedPortion;
             
-            return (
-                (position.debtAmount * remainingPortion) / PRICE_PRECISION,
-                (position.collateralAmount * remainingPortion) / PRICE_PRECISION
-            );
-        }
-    }
+    //         return (
+    //             (position.debtAmount * remainingPortion) / PRICE_PRECISION,
+    //             (position.collateralAmount * remainingPortion) / PRICE_PRECISION
+    //         );
+    //     }
+    // }
     
     /**
      * @notice Calculate tick range based on position's actual collateral and debt
