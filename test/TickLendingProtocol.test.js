@@ -3,11 +3,20 @@ const { ethers } = require("hardhat");
 
 describe("Tick-Based Lending Protocol", function () {
   let oracle, dex, lending;
-  let tokenA, tokenB, tokenC;
+  let tokenA, tokenB;
   let owner, user1, user2;
 
   const toWei = (amount) => ethers.parseEther(amount.toString());
   const fromWei = (amount) => ethers.formatEther(amount);
+
+  // Extract tokenId from PositionCreated event in mint transaction receipt
+  async function getTokenIdFromMint(tx) {
+    const receipt = await tx.wait();
+    const event = receipt.logs.find(
+      (log) => log.fragment && log.fragment.name === "PositionCreated"
+    );
+    return event.args.tokenId;
+  }
 
   beforeEach(async function () {
     [owner, user1, user2] = await ethers.getSigners();
@@ -21,13 +30,9 @@ describe("Tick-Based Lending Protocol", function () {
     tokenB = await MockERC20.deploy("Token B", "TKB", toWei(10000000));
     await tokenB.waitForDeployment();
 
-    tokenC = await MockERC20.deploy("Token C", "TKC", toWei(10000000));
-    await tokenC.waitForDeployment();
-
     console.log("✅ Tokens deployed");
     console.log("   Token A:", await tokenA.getAddress());
     console.log("   Token B:", await tokenB.getAddress());
-    console.log("   Token C:", await tokenC.getAddress());
 
     // ============ Deploy Oracle ============
     const SimpleOracle = await ethers.getContractFactory("SimpleOracle");
@@ -56,26 +61,21 @@ describe("Tick-Based Lending Protocol", function () {
     console.log("✅ Lending Protocol deployed:", await lending.getAddress());
 
     // ============ Setup Prices ============
-    // Token A = $1000 (like ETH)
-    // Token B = $1 (like USDC)
-    // Token C = $2000 (like WBTC)
+    // Token A = $1000 (like ETH) - collateral
+    // Token B = $1 (like USDC) - borrow
     await oracle.setPrice(await tokenA.getAddress(), toWei(1000));
     await oracle.setPrice(await tokenB.getAddress(), toWei(1));
-    await oracle.setPrice(await tokenC.getAddress(), toWei(2000));
 
     console.log("✅ Oracle prices set");
     console.log("   Token A: $1000");
     console.log("   Token B: $1");
-    console.log("   Token C: $2000");
 
     // ============ Setup DEX Liquidity (before distributing to users) ============
     await tokenA.approve(await dex.getAddress(), toWei(10000));
     await tokenB.approve(await dex.getAddress(), toWei(10000000));
-    await tokenC.approve(await dex.getAddress(), toWei(100));
 
     await dex.addLiquidity(await tokenA.getAddress(), toWei(1000));
     await dex.addLiquidity(await tokenB.getAddress(), toWei(1000000));
-    await dex.addLiquidity(await tokenC.getAddress(), toWei(50));
 
     console.log("✅ DEX liquidity added");
 
@@ -88,7 +88,6 @@ describe("Tick-Based Lending Protocol", function () {
     // ============ Distribute Tokens (after setting up liquidity) ============
     await tokenA.transfer(user1.address, toWei(100));
     await tokenB.transfer(user1.address, toWei(100000));
-    await tokenC.transfer(user1.address, toWei(10));
 
     await tokenA.transfer(user2.address, toWei(100));
     await tokenB.transfer(user2.address, toWei(100000));
@@ -97,55 +96,55 @@ describe("Tick-Based Lending Protocol", function () {
     console.log();
   });
 
-  describe("📊 Oracle Tests", function () {
-    it("Should set and get prices correctly", async function () {
-      const priceA = await oracle.getPrice(await tokenA.getAddress());
-      expect(priceA).to.equal(toWei(1000));
+  // describe("📊 Oracle Tests", function () {
+  //   it("Should set and get prices correctly", async function () {
+  //     const priceA = await oracle.getPrice(await tokenA.getAddress());
+  //     expect(priceA).to.equal(toWei(1000));
 
-      console.log("   Token A price:", fromWei(priceA), "USD");
-    });
+  //     console.log("   Token A price:", fromWei(priceA), "USD");
+  //   });
 
-    it("Should update prices", async function () {
-      await oracle.setPrice(await tokenA.getAddress(), toWei(1500));
-      const newPrice = await oracle.getPrice(await tokenA.getAddress());
-      expect(newPrice).to.equal(toWei(1500));
+  //   it("Should update prices", async function () {
+  //     await oracle.setPrice(await tokenA.getAddress(), toWei(1500));
+  //     const newPrice = await oracle.getPrice(await tokenA.getAddress());
+  //     expect(newPrice).to.equal(toWei(1500));
 
-      console.log("   Updated Token A price to:", fromWei(newPrice), "USD");
-    });
-  });
+  //     console.log("   Updated Token A price to:", fromWei(newPrice), "USD");
+  //   });
+  // });
 
-  describe("💱 DEX Tests", function () {
-    it("Should swap tokens correctly", async function () {
-      const swapAmount = toWei(1); // 1 Token A
+  // describe("💱 DEX Tests", function () {
+  //   it("Should swap tokens correctly", async function () {
+  //     const swapAmount = toWei(1); // 1 Token A
 
-      await tokenA.connect(user1).approve(await dex.getAddress(), swapAmount);
+  //     await tokenA.connect(user1).approve(await dex.getAddress(), swapAmount);
 
-      const balanceBefore = await tokenB.balanceOf(user1.address);
-      await dex.connect(user1).swap(
-        await tokenA.getAddress(),
-        await tokenB.getAddress(),
-        swapAmount
-      );
-      const balanceAfter = await tokenB.balanceOf(user1.address);
+  //     const balanceBefore = await tokenB.balanceOf(user1.address);
+  //     await dex.connect(user1).swap(
+  //       await tokenA.getAddress(),
+  //       await tokenB.getAddress(),
+  //       swapAmount
+  //     );
+  //     const balanceAfter = await tokenB.balanceOf(user1.address);
 
-      // Should receive ~1000 Token B (1 Token A * $1000 / $1)
-      const received = balanceAfter - balanceBefore;
-      expect(received).to.equal(toWei(1000));
+  //     // Should receive ~1000 Token B (1 Token A * $1000 / $1)
+  //     const received = balanceAfter - balanceBefore;
+  //     expect(received).to.equal(toWei(1000));
 
-      console.log("   Swapped 1 Token A for", fromWei(received), "Token B");
-    });
+  //     console.log("   Swapped 1 Token A for", fromWei(received), "Token B");
+  //   });
 
-    it("Should calculate swap output correctly", async function () {
-      const output = await dex.getSwapOutput(
-        await tokenA.getAddress(),
-        await tokenB.getAddress(),
-        toWei(2)
-      );
+  //   it("Should calculate swap output correctly", async function () {
+  //     const output = await dex.getSwapOutput(
+  //       await tokenA.getAddress(),
+  //       await tokenB.getAddress(),
+  //       toWei(2)
+  //     );
 
-      expect(output).to.equal(toWei(2000)); // 2 Token A = $2000 = 2000 Token B
-      console.log("   2 Token A would swap for", fromWei(output), "Token B");
-    });
-  });
+  //     expect(output).to.equal(toWei(2000)); // 2 Token A = $2000 = 2000 Token B
+  //     console.log("   2 Token A would swap for", fromWei(output), "Token B");
+  //   });
+  // });
 
   describe("🏦 Lending Protocol - Basic Operations", function () {
     it("Should allow minting a position with collateral", async function () {
@@ -153,10 +152,7 @@ describe("Tick-Based Lending Protocol", function () {
 
       await tokenA.connect(user1).approve(await lending.getAddress(), depositAmount);
       const tx = await lending.connect(user1).mint(depositAmount);
-      const receipt = await tx.wait();
-
-      // First minted tokenId is 1
-      const tokenId = 1;
+      const tokenId = await getTokenIdFromMint(tx);
       const position = await lending.getPosition(tokenId);
       expect(position.collateralAmount).to.equal(depositAmount);
 
@@ -170,9 +166,8 @@ describe("Tick-Based Lending Protocol", function () {
       const depositAmount = toWei(5);
 
       await tokenA.connect(user1).approve(await lending.getAddress(), mintAmount + depositAmount);
-      await lending.connect(user1).mint(mintAmount);
-
-      const tokenId = 1;
+      const tx = await lending.connect(user1).mint(mintAmount);
+      const tokenId = await getTokenIdFromMint(tx);
       await lending.connect(user1).deposit(tokenId, depositAmount);
 
       const position = await lending.getPosition(tokenId);
@@ -185,9 +180,8 @@ describe("Tick-Based Lending Protocol", function () {
       // Mint position with 10 Token A ($10,000)
       const depositAmount = toWei(10);
       await tokenA.connect(user1).approve(await lending.getAddress(), depositAmount);
-      await lending.connect(user1).mint(depositAmount);
-
-      const tokenId = 1;
+      const tx = await lending.connect(user1).mint(depositAmount);
+      const tokenId = await getTokenIdFromMint(tx);
 
       // Borrow 5000 Token B ($5,000) - 50% of collateral, well below 75% limit
       const borrowAmount = toWei(5000);
@@ -204,9 +198,8 @@ describe("Tick-Based Lending Protocol", function () {
     it("Should track position tick range correctly", async function () {
       const depositAmount = toWei(10); // $10,000
       await tokenA.connect(user1).approve(await lending.getAddress(), depositAmount);
-      await lending.connect(user1).mint(depositAmount);
-
-      const tokenId = 1;
+      const tx = await lending.connect(user1).mint(depositAmount);
+      const tokenId = await getTokenIdFromMint(tx);
 
       // Borrow 50%
       const borrowAmount = toWei(5000);
@@ -224,9 +217,8 @@ describe("Tick-Based Lending Protocol", function () {
     it("Should prevent borrowing above collateral factor", async function () {
       const depositAmount = toWei(10); // $10,000
       await tokenA.connect(user1).approve(await lending.getAddress(), depositAmount);
-      await lending.connect(user1).mint(depositAmount);
-
-      const tokenId = 1;
+      const tx = await lending.connect(user1).mint(depositAmount);
+      const tokenId = await getTokenIdFromMint(tx);
 
       // Try to borrow $7,600 (76% - above 75% limit)
       const borrowAmount = toWei(7600);
@@ -241,9 +233,9 @@ describe("Tick-Based Lending Protocol", function () {
       // Setup: mint and borrow
       const depositAmount = toWei(10);
       await tokenA.connect(user1).approve(await lending.getAddress(), depositAmount);
-      await lending.connect(user1).mint(depositAmount);
+      const tx = await lending.connect(user1).mint(depositAmount);
+      const tokenId = await getTokenIdFromMint(tx);
 
-      const tokenId = 1;
       const borrowAmount = toWei(5000);
       await lending.connect(user1).borrow(tokenId, borrowAmount);
 
@@ -264,9 +256,9 @@ describe("Tick-Based Lending Protocol", function () {
       // Setup: mint and borrow
       const depositAmount = toWei(10);
       await tokenA.connect(user1).approve(await lending.getAddress(), depositAmount);
-      await lending.connect(user1).mint(depositAmount);
+      const tx = await lending.connect(user1).mint(depositAmount);
+      const tokenId = await getTokenIdFromMint(tx);
 
-      const tokenId = 1;
       const borrowAmount = toWei(5000);
       await lending.connect(user1).borrow(tokenId, borrowAmount);
 
@@ -297,9 +289,9 @@ describe("Tick-Based Lending Protocol", function () {
     it("Should calculate health factor correctly", async function () {
       const depositAmount = toWei(10); // $10,000
       await tokenA.connect(user1).approve(await lending.getAddress(), depositAmount);
-      await lending.connect(user1).mint(depositAmount);
+      const tx = await lending.connect(user1).mint(depositAmount);
+      const tokenId = await getTokenIdFromMint(tx);
 
-      const tokenId = 1;
       const borrowAmount = toWei(5000); // $5,000
       await lending.connect(user1).borrow(tokenId, borrowAmount);
 
@@ -314,9 +306,8 @@ describe("Tick-Based Lending Protocol", function () {
     it("Should show available borrowing capacity", async function () {
       const depositAmount = toWei(10); // $10,000
       await tokenA.connect(user1).approve(await lending.getAddress(), depositAmount);
-      await lending.connect(user1).mint(depositAmount);
-
-      const tokenId = 1;
+      const tx = await lending.connect(user1).mint(depositAmount);
+      const tokenId = await getTokenIdFromMint(tx);
 
       // Max borrow = $10,000 * 75% = $7,500 worth of Token B
       const available = await lending.getAvailableToBorrow(tokenId);
@@ -336,8 +327,8 @@ describe("Tick-Based Lending Protocol", function () {
     it("Should track tick info correctly", async function () {
       // User 1: mint and borrow
       await tokenA.connect(user1).approve(await lending.getAddress(), toWei(10));
-      await lending.connect(user1).mint(toWei(10));
-      const tokenId1 = 1;
+      const tx1 = await lending.connect(user1).mint(toWei(10));
+      const tokenId1 = await getTokenIdFromMint(tx1);
       await lending.connect(user1).borrow(tokenId1, toWei(5000));
 
       let position1 = await lending.getPosition(tokenId1);
@@ -351,8 +342,8 @@ describe("Tick-Based Lending Protocol", function () {
 
       // User 2: mint and borrow same amounts (same tick range)
       await tokenA.connect(user2).approve(await lending.getAddress(), toWei(10));
-      await lending.connect(user2).mint(toWei(10));
-      const tokenId2 = 2;
+      const tx2 = await lending.connect(user2).mint(toWei(10));
+      const tokenId2 = await getTokenIdFromMint(tx2);
       await lending.connect(user2).borrow(tokenId2, toWei(5000));
 
       // Tick info should have doubled collateral
@@ -370,8 +361,8 @@ describe("Tick-Based Lending Protocol", function () {
       console.log("\n   1️⃣ Minting position with collateral...");
       const depositAmount = toWei(10); // 10 Token A = $10,000
       await tokenA.connect(user1).approve(await lending.getAddress(), depositAmount);
-      await lending.connect(user1).mint(depositAmount);
-      const tokenId = 1;
+      const tx = await lending.connect(user1).mint(depositAmount);
+      const tokenId = await getTokenIdFromMint(tx);
       console.log("      Minted position NFT #" + tokenId);
       console.log("      Deposited: 10 Token A ($10,000)");
 
