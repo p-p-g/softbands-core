@@ -2,7 +2,7 @@ const { expect } = require("chai");
 const { ethers } = require("hardhat");
 
 describe("Tick-Based Lending Protocol", function () {
-  let oracle, dex, lending;
+  let oracle, dex, lending, liquidityProvider;
   let tokenA, tokenB;
   let owner, user1, user2;
 
@@ -48,13 +48,21 @@ describe("Tick-Based Lending Protocol", function () {
 
     console.log("✅ DEX deployed:", await dex.getAddress());
 
+    // ============ Deploy Liquidity Provider ============
+    const MockLiquidityProvider = await ethers.getContractFactory("MockLiquidityProvider");
+    liquidityProvider = await MockLiquidityProvider.deploy(await oracle.getAddress());
+    await liquidityProvider.waitForDeployment();
+
+    console.log("✅ Liquidity Provider deployed:", await liquidityProvider.getAddress());
+
     // ============ Deploy Lending Protocol ============
     const TickLendingProtocol = await ethers.getContractFactory("TickLendingProtocol");
     lending = await TickLendingProtocol.deploy(
       await oracle.getAddress(),
       await tokenA.getAddress(),
       await tokenB.getAddress(),
-      await dex.getAddress()
+      await dex.getAddress(),
+      await liquidityProvider.getAddress()
     );
     await lending.waitForDeployment();
 
@@ -69,21 +77,6 @@ describe("Tick-Based Lending Protocol", function () {
     console.log("✅ Oracle prices set");
     console.log("   Token A: $1000");
     console.log("   Token B: $1");
-
-    // ============ Setup DEX Liquidity (before distributing to users) ============
-    await tokenA.approve(await dex.getAddress(), toWei(10000));
-    await tokenB.approve(await dex.getAddress(), toWei(10000000));
-
-    await dex.addLiquidity(await tokenA.getAddress(), toWei(1000));
-    await dex.addLiquidity(await tokenB.getAddress(), toWei(1000000));
-
-    console.log("✅ DEX liquidity added");
-
-    // ============ Setup Lending Protocol Liquidity ============
-    // Transfer borrow tokens (Token B) directly to lending contract for borrows
-    await tokenB.transfer(await lending.getAddress(), toWei(500000));
-
-    console.log("✅ Lending protocol liquidity added");
 
     // ============ Distribute Tokens (after setting up liquidity) ============
     await tokenA.transfer(user1.address, toWei(100));

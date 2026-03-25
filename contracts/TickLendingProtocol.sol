@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.0;
 
-import "./SimpleOracle.sol";
+import "./interfaces/IOracle.sol";
+import "./interfaces/IDEX.sol";
+import "./interfaces/ILiquidityProvider.sol";
 import "./libraries/TickMath.sol";
 import "./PositionNFT.sol";
-import "./SimpleDEX.sol";
 
-// Extended IERC20 interface with approve function
-interface IERC20Extended {
+interface IERC20 {
     function transferFrom(address from, address to, uint256 amount) external returns (bool);
     function transfer(address to, uint256 amount) external returns (bool);
     function balanceOf(address account) external view returns (uint256);
@@ -98,9 +98,10 @@ contract TickLendingProtocol {
     
     // ============ State Variables ============
     
-    SimpleOracle public oracle;
+    IOracle public oracle;
     PositionNFT public positionNFT;
-    SimpleDEX public dex;
+    IDEX public dex;
+    ILiquidityProvider public liquidityProvider;
     
     /// @notice Global protocol state (like Uniswap V3's slot0)
     State public state;
@@ -122,17 +123,19 @@ contract TickLendingProtocol {
     
     // ============ Constructor ============
     
-    constructor(address _oracle, address _collateralToken, address _borrowToken, address _dex) {
+    constructor(address _oracle, address _collateralToken, address _borrowToken, address _dex, address _liquidityProvider) {
         require(_oracle != address(0), "Invalid oracle address");
         require(_collateralToken != address(0), "Invalid collateral token");
         require(_borrowToken != address(0), "Invalid borrow token");
         require(_dex != address(0), "Invalid dex address");
-        
-        oracle = SimpleOracle(_oracle);
+        require(_liquidityProvider != address(0), "Invalid liquidity provider address");
+
+        oracle = IOracle(_oracle);
         COLLATERAL_TOKEN = _collateralToken;
         BORROW_TOKEN = _borrowToken;
-        dex = SimpleDEX(_dex);
-        
+        dex = IDEX(_dex);
+        liquidityProvider = ILiquidityProvider(_liquidityProvider);
+
         // Deploy PositionNFT contract
         positionNFT = new PositionNFT(address(this));
     }
@@ -241,6 +244,8 @@ contract TickLendingProtocol {
         // require(liquidityPool[BORROW_TOKEN] >= amount, "Insufficient protocol liquidity");
 
         Position storage position = positions[tokenId];
+        // Borrow from liquidity provider (AAVE-compatible), then forward to user
+        liquidityProvider.borrow(BORROW_TOKEN, amount, 2, 0, address(this));
         require(IERC20(BORROW_TOKEN).transfer(msg.sender, amount), "Transfer failed");
         _destructPosition(tokenId);
         positions[tokenId] = _constructPosition(position.collateralAmount, position.debtAmount + amount);
@@ -265,6 +270,9 @@ contract TickLendingProtocol {
             IERC20(BORROW_TOKEN).transferFrom(msg.sender, address(this), amount),
             "Transfer failed"
         );
+        // Repay to liquidity provider (AAVE-compatible)
+        IERC20(BORROW_TOKEN).approve(address(liquidityProvider), amount);
+        liquidityProvider.repay(BORROW_TOKEN, amount, 2, address(this));
         _destructPosition(tokenId);
         positions[tokenId] = _constructPosition(position.collateralAmount, position.debtAmount - amount);
         emit Repaid(tokenId, BORROW_TOKEN, amount);
@@ -338,7 +346,7 @@ contract TickLendingProtocol {
                 uint128 collateralToSell = ticks[tick].collateralAmount;
                 if (collateralToSell > 0) {
                     // Approve DEX to spend collateral
-                    IERC20Extended(COLLATERAL_TOKEN).approve(address(dex), collateralToSell);
+                    IERC20(COLLATERAL_TOKEN).approve(address(dex), collateralToSell);
                     
                     // Swap collateral for borrow tokens at oracle price
                     uint256 debtReceived = dex.swap(
@@ -358,7 +366,7 @@ contract TickLendingProtocol {
                 uint128 debtToSell = ticks[tick].debtAmount;
                 if (debtToSell > 0) {
                     // Approve DEX to spend debt tokens
-                    IERC20Extended(BORROW_TOKEN).approve(address(dex), debtToSell);
+                    IERC20(BORROW_TOKEN).approve(address(dex), debtToSell);
                     
                     // Swap debt tokens for collateral at oracle price
                     uint256 collateralReceived = dex.swap(
