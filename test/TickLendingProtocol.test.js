@@ -62,7 +62,8 @@ describe("Tick-Based Lending Protocol", function () {
       await tokenA.getAddress(),
       await tokenB.getAddress(),
       await dex.getAddress(),
-      await liquidityProvider.getAddress()
+      await liquidityProvider.getAddress(),
+      7000 // SOFT_LIQUIDATION_THRESHOLD (70%)
     );
     await lending.waitForDeployment();
 
@@ -418,6 +419,120 @@ describe("Tick-Based Lending Protocol", function () {
       console.log("      Position NFT burned!");
 
       console.log("\n   ✅ Complete cycle successful!");
+    });
+  });
+
+  describe("🔄 Soft Liquidation Round-Trip (Price Lag)", function () {
+    it("Should lose collateral after sell-cheap/buy-expensive rebalance cycle", async function () {
+      /**
+       * Demonstrates the price-lag problem with non-continuous rebalancing:
+       *
+       * Each tick represents a specific price level. But rebalance() is called
+       * at arbitrary times, so collateral at tick B gets sold at the CURRENT
+       * oracle price (lagged), not at tick B's theoretical price.
+       *
+       * Flow:
+       * 1. currentTick at C (0). User deposits collateral → distributed at B ticks.
+       * 2. Move tick to A (below position). Harmless — just moves pointer.
+       * 3. Move tick UP through B → C. Sells collateral CHEAP (at low oracle price).
+       * 4. Move tick DOWN through B → A. Buys back collateral EXPENSIVE (at high oracle price).
+       *    → Ticks now hold LESS collateral than before.
+       * 5. Move tick UP through B → C again. Sells reduced collateral.
+       * 6. User tries to repay + redeem all original collateral.
+       *    → FAILS: ticks have less collateral than position bookkeeping expects.
+       */
+
+      console.log("\n   === Price Lag Round-Trip Test ===");
+
+      // Step 1: User creates position (currentTick = 0, right of position ticks)
+      const depositAmount = toWei(10); // 10 Token A = $10,000
+      const borrowAmount = toWei(5000); // $5,000 (50%)
+
+      await tokenA.connect(user1).approve(await lending.getAddress(), depositAmount);
+      const mintTx = await lending.connect(user1).mint(depositAmount);
+      const tokenId = await getTokenIdFromMint(mintTx);
+      await lending.connect(user1).borrow(tokenId, borrowAmount);
+
+      const pos = await lending.getPosition(tokenId);
+      const tickLower = pos.tickLower;
+      const tickUpper = pos.tickUpper;
+      const midTick = tickLower + (tickUpper - tickLower) / 2n;
+
+      console.log("   Position ticks: [", tickLower.toString(), ",", tickUpper.toString(), "]");
+      console.log("   Collateral:", fromWei(pos.collateralAmount), "Token A");
+
+      // Record original collateral at mid tick
+      const originalTickCollateral = (await lending.getTickInfo(midTick)).collateralAmount;
+      console.log("   Tick", midTick.toString(), "original collateral:", originalTickCollateral.toString());
+
+      // Step 2: Move tick to A (below position ticks)
+      // Raise Token A → ratio shrinks → tick goes more negative
+      console.log("\n   Step 2: Moving tick to A (below position)...");
+      await oracle.setPrice(await tokenA.getAddress(), toWei(800));
+      await lending.rebalance();
+      let st = await lending.state();
+      console.log("   currentTick at A:", st.currentTick.toString());
+
+      // Step 3: Move tick UP through position (sell collateral CHEAP at $300-$450)
+      console.log("\n   Step 3: Selling collateral CHEAP (Token A at $300-$450)...");
+      await oracle.setPrice(await tokenA.getAddress(), toWei(450));
+      await lending.rebalance();
+      await oracle.setPrice(await tokenA.getAddress(), toWei(350));
+      await lending.rebalance();
+      await oracle.setPrice(await tokenA.getAddress(), toWei(300));
+      await lending.rebalance();
+      st = await lending.state();
+      console.log("   currentTick at C:", st.currentTick.toString());
+
+      // Verify: collateral sold, debt tokens at ticks
+      let tickInfo = await lending.getTickInfo(midTick);
+      console.log("   Tick", midTick.toString(), "collateral: 0, debt:", tickInfo.debtAmount.toString());
+      expect(tickInfo.collateralAmount).to.equal(0);
+
+      // Step 4: Move tick DOWN back to A (buy back collateral EXPENSIVE at $800)
+      console.log("\n   Step 4: Buying back collateral EXPENSIVE (Token A at $800)...");
+      await oracle.setPrice(await tokenA.getAddress(), toWei(800));
+      await lending.rebalance();
+      st = await lending.state();
+      console.log("   currentTick at A:", st.currentTick.toString());
+
+      // Check: ticks should have LESS collateral than original (sold cheap, bought expensive)
+      tickInfo = await lending.getTickInfo(midTick);
+      console.log("   Tick", midTick.toString(), "collateral after buyback:", tickInfo.collateralAmount.toString());
+      console.log("   Original was:", originalTickCollateral.toString());
+      console.log("   Loss per tick:", (originalTickCollateral - tickInfo.collateralAmount).toString());
+
+      // Step 5: Move tick UP past position again so user can interact
+      console.log("\n   Step 5: Moving tick back to C (above position)...");
+      await oracle.setPrice(await tokenA.getAddress(), toWei(450));
+      await lending.rebalance();
+      await oracle.setPrice(await tokenA.getAddress(), toWei(350));
+      await lending.rebalance();
+      await oracle.setPrice(await tokenA.getAddress(), toWei(300));
+      await lending.rebalance();
+      st = await lending.state();
+      console.log("   currentTick:", st.currentTick.toString());
+      expect(st.currentTick).to.be.greaterThan(tickUpper);
+
+      // Step 6: Restore price, user tries to repay + redeem
+      console.log("\n   Step 6: User tries to recover all collateral...");
+      await oracle.setPrice(await tokenA.getAddress(), toWei(1000));
+      // DON'T rebalance — keep currentTick above tickUpper
+
+      await tokenB.connect(user1).approve(await lending.getAddress(), borrowAmount);
+
+      // User tries to repay and then redeem original deposit
+      // This WILL FAIL — _destructPosition tries to subtract original collateralPerTick
+      // from ticks that now hold less (sold cheap, bought expensive)
+      // The underflow IS the economic loss from price lag
+      await expect(
+        lending.connect(user1).repay(tokenId, borrowAmount)
+      ).to.be.reverted;
+
+      console.log("   ✅ Confirmed: user cannot recover collateral");
+      console.log("      Reason: rebalance sold collateral at $300-$450 (cheap)");
+      console.log("      and bought back at $800 (expensive)");
+      console.log("      Ticks now hold less collateral than position expects → underflow");
     });
   });
 });

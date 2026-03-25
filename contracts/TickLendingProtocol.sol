@@ -33,8 +33,8 @@ contract TickLendingProtocol {
     
     // ============ Constants ============
     
-    /// @notice Soft liquidation threshold health factor
-    uint256 public constant SOFT_LIQUIDATION_THRESHOLD = 7000;
+    /// @notice Soft liquidation threshold health factor (set at deployment)
+    uint256 public immutable SOFT_LIQUIDATION_THRESHOLD;
     
     /// @notice Full collateral threshold health factor
     uint256 public constant FULL_COLLATERAL_THRESHOLD = 10000;
@@ -123,18 +123,27 @@ contract TickLendingProtocol {
     
     // ============ Constructor ============
     
-    constructor(address _oracle, address _collateralToken, address _borrowToken, address _dex, address _liquidityProvider) {
+    constructor(
+        address _oracle,
+        address _collateralToken,
+        address _borrowToken,
+        address _dex,
+        address _liquidityProvider,
+        uint256 _softLiquidationThreshold
+    ) {
         require(_oracle != address(0), "Invalid oracle address");
         require(_collateralToken != address(0), "Invalid collateral token");
         require(_borrowToken != address(0), "Invalid borrow token");
         require(_dex != address(0), "Invalid dex address");
         require(_liquidityProvider != address(0), "Invalid liquidity provider address");
+        require(_softLiquidationThreshold < FULL_COLLATERAL_THRESHOLD, "Invalid threshold");
 
         oracle = IOracle(_oracle);
         COLLATERAL_TOKEN = _collateralToken;
         BORROW_TOKEN = _borrowToken;
         dex = IDEX(_dex);
         liquidityProvider = ILiquidityProvider(_liquidityProvider);
+        SOFT_LIQUIDATION_THRESHOLD = _softLiquidationThreshold;
 
         // Deploy PositionNFT contract
         positionNFT = new PositionNFT(address(this));
