@@ -14,13 +14,13 @@ describe("Tick-Based Lending Protocol", function () {
 
     // ============ Deploy Mock Tokens ============
     const MockERC20 = await ethers.getContractFactory("MockERC20");
-    
+
     tokenA = await MockERC20.deploy("Token A", "TKA", toWei(10000000));
     await tokenA.waitForDeployment();
-    
+
     tokenB = await MockERC20.deploy("Token B", "TKB", toWei(10000000));
     await tokenB.waitForDeployment();
-    
+
     tokenC = await MockERC20.deploy("Token C", "TKC", toWei(10000000));
     await tokenC.waitForDeployment();
 
@@ -33,21 +33,26 @@ describe("Tick-Based Lending Protocol", function () {
     const SimpleOracle = await ethers.getContractFactory("SimpleOracle");
     oracle = await SimpleOracle.deploy();
     await oracle.waitForDeployment();
-    
+
     console.log("✅ Oracle deployed:", await oracle.getAddress());
 
     // ============ Deploy DEX ============
     const SimpleDEX = await ethers.getContractFactory("SimpleDEX");
     dex = await SimpleDEX.deploy(await oracle.getAddress());
     await dex.waitForDeployment();
-    
+
     console.log("✅ DEX deployed:", await dex.getAddress());
 
     // ============ Deploy Lending Protocol ============
     const TickLendingProtocol = await ethers.getContractFactory("TickLendingProtocol");
-    lending = await TickLendingProtocol.deploy(await oracle.getAddress());
+    lending = await TickLendingProtocol.deploy(
+      await oracle.getAddress(),
+      await tokenA.getAddress(),
+      await tokenB.getAddress(),
+      await dex.getAddress()
+    );
     await lending.waitForDeployment();
-    
+
     console.log("✅ Lending Protocol deployed:", await lending.getAddress());
 
     // ============ Setup Prices ============
@@ -57,7 +62,7 @@ describe("Tick-Based Lending Protocol", function () {
     await oracle.setPrice(await tokenA.getAddress(), toWei(1000));
     await oracle.setPrice(await tokenB.getAddress(), toWei(1));
     await oracle.setPrice(await tokenC.getAddress(), toWei(2000));
-    
+
     console.log("✅ Oracle prices set");
     console.log("   Token A: $1000");
     console.log("   Token B: $1");
@@ -67,27 +72,27 @@ describe("Tick-Based Lending Protocol", function () {
     await tokenA.approve(await dex.getAddress(), toWei(10000));
     await tokenB.approve(await dex.getAddress(), toWei(10000000));
     await tokenC.approve(await dex.getAddress(), toWei(100));
-    
+
     await dex.addLiquidity(await tokenA.getAddress(), toWei(1000));
     await dex.addLiquidity(await tokenB.getAddress(), toWei(1000000));
     await dex.addLiquidity(await tokenC.getAddress(), toWei(50));
-    
+
     console.log("✅ DEX liquidity added");
 
     // ============ Setup Lending Protocol Liquidity ============
-    await tokenB.approve(await lending.getAddress(), toWei(10000000));
-    await lending.addProtocolLiquidity(await tokenB.getAddress(), toWei(500000));
-    
+    // Transfer borrow tokens (Token B) directly to lending contract for borrows
+    await tokenB.transfer(await lending.getAddress(), toWei(500000));
+
     console.log("✅ Lending protocol liquidity added");
 
     // ============ Distribute Tokens (after setting up liquidity) ============
     await tokenA.transfer(user1.address, toWei(100));
     await tokenB.transfer(user1.address, toWei(100000));
     await tokenC.transfer(user1.address, toWei(10));
-    
+
     await tokenA.transfer(user2.address, toWei(100));
     await tokenB.transfer(user2.address, toWei(100000));
-    
+
     console.log("✅ Tokens distributed to users");
     console.log();
   });
@@ -96,7 +101,7 @@ describe("Tick-Based Lending Protocol", function () {
     it("Should set and get prices correctly", async function () {
       const priceA = await oracle.getPrice(await tokenA.getAddress());
       expect(priceA).to.equal(toWei(1000));
-      
+
       console.log("   Token A price:", fromWei(priceA), "USD");
     });
 
@@ -104,7 +109,7 @@ describe("Tick-Based Lending Protocol", function () {
       await oracle.setPrice(await tokenA.getAddress(), toWei(1500));
       const newPrice = await oracle.getPrice(await tokenA.getAddress());
       expect(newPrice).to.equal(toWei(1500));
-      
+
       console.log("   Updated Token A price to:", fromWei(newPrice), "USD");
     });
   });
@@ -112,9 +117,9 @@ describe("Tick-Based Lending Protocol", function () {
   describe("💱 DEX Tests", function () {
     it("Should swap tokens correctly", async function () {
       const swapAmount = toWei(1); // 1 Token A
-      
+
       await tokenA.connect(user1).approve(await dex.getAddress(), swapAmount);
-      
+
       const balanceBefore = await tokenB.balanceOf(user1.address);
       await dex.connect(user1).swap(
         await tokenA.getAddress(),
@@ -122,11 +127,11 @@ describe("Tick-Based Lending Protocol", function () {
         swapAmount
       );
       const balanceAfter = await tokenB.balanceOf(user1.address);
-      
+
       // Should receive ~1000 Token B (1 Token A * $1000 / $1)
       const received = balanceAfter - balanceBefore;
       expect(received).to.equal(toWei(1000));
-      
+
       console.log("   Swapped 1 Token A for", fromWei(received), "Token B");
     });
 
@@ -136,128 +141,155 @@ describe("Tick-Based Lending Protocol", function () {
         await tokenB.getAddress(),
         toWei(2)
       );
-      
+
       expect(output).to.equal(toWei(2000)); // 2 Token A = $2000 = 2000 Token B
       console.log("   2 Token A would swap for", fromWei(output), "Token B");
     });
   });
 
   describe("🏦 Lending Protocol - Basic Operations", function () {
-    it("Should allow deposit of collateral", async function () {
+    it("Should allow minting a position with collateral", async function () {
       const depositAmount = toWei(10); // 10 Token A = $10,000
-      
+
       await tokenA.connect(user1).approve(await lending.getAddress(), depositAmount);
-      await lending.connect(user1).deposit(await tokenA.getAddress(), depositAmount);
-      
-      const position = await lending.getPosition(user1.address);
+      const tx = await lending.connect(user1).mint(depositAmount);
+      const receipt = await tx.wait();
+
+      // First minted tokenId is 1
+      const tokenId = 1;
+      const position = await lending.getPosition(tokenId);
       expect(position.collateralAmount).to.equal(depositAmount);
-      
+
+      console.log("   Minted position NFT #" + tokenId);
       console.log("   Deposited:", fromWei(depositAmount), "Token A");
       console.log("   Collateral value: $10,000");
     });
 
-    it("Should allow borrowing against collateral", async function () {
-      // Deposit 10 Token A ($10,000)
-      const depositAmount = toWei(10);
-      await tokenA.connect(user1).approve(await lending.getAddress(), depositAmount);
-      await lending.connect(user1).deposit(await tokenA.getAddress(), depositAmount);
-      
-      // Borrow 5000 Token B ($5,000) - 50% of collateral, well below 75% limit
-      const borrowAmount = toWei(5000);
-      await lending.connect(user1).borrow(await tokenB.getAddress(), borrowAmount);
-      
-      const position = await lending.getPosition(user1.address);
-      expect(position.debtAmount).to.equal(borrowAmount);
-      
-      console.log("   Borrowed:", fromWei(borrowAmount), "Token B ($5,000)");
-      console.log("   Utilization: 50% of collateral");
-      console.log("   Position tick:", position.tick.toString());
+    it("Should allow depositing more collateral to existing position", async function () {
+      const mintAmount = toWei(5);
+      const depositAmount = toWei(5);
+
+      await tokenA.connect(user1).approve(await lending.getAddress(), mintAmount + depositAmount);
+      await lending.connect(user1).mint(mintAmount);
+
+      const tokenId = 1;
+      await lending.connect(user1).deposit(tokenId, depositAmount);
+
+      const position = await lending.getPosition(tokenId);
+      expect(position.collateralAmount).to.equal(mintAmount + depositAmount);
+
+      console.log("   Total collateral:", fromWei(position.collateralAmount), "Token A");
     });
 
-    it("Should track position tick correctly", async function () {
+    it("Should allow borrowing against collateral", async function () {
+      // Mint position with 10 Token A ($10,000)
+      const depositAmount = toWei(10);
+      await tokenA.connect(user1).approve(await lending.getAddress(), depositAmount);
+      await lending.connect(user1).mint(depositAmount);
+
+      const tokenId = 1;
+
+      // Borrow 5000 Token B ($5,000) - 50% of collateral, well below 75% limit
+      const borrowAmount = toWei(5000);
+      await lending.connect(user1).borrow(tokenId, borrowAmount);
+
+      const position = await lending.getPosition(tokenId);
+      expect(position.debtAmount).to.equal(borrowAmount);
+
+      console.log("   Borrowed:", fromWei(borrowAmount), "Token B ($5,000)");
+      console.log("   Utilization: 50% of collateral");
+      console.log("   Tick range: [", position.tickLower.toString(), ",", position.tickUpper.toString(), "]");
+    });
+
+    it("Should track position tick range correctly", async function () {
       const depositAmount = toWei(10); // $10,000
       await tokenA.connect(user1).approve(await lending.getAddress(), depositAmount);
-      await lending.connect(user1).deposit(await tokenA.getAddress(), depositAmount);
-      
-      // Borrow 50% -> tick should be ~50
+      await lending.connect(user1).mint(depositAmount);
+
+      const tokenId = 1;
+
+      // Borrow 50%
       const borrowAmount = toWei(5000);
-      await lending.connect(user1).borrow(await tokenB.getAddress(), borrowAmount);
-      
-      let position = await lending.getPosition(user1.address);
-      console.log("   Initial tick (50% debt):", position.tick.toString());
-      expect(position.tick).to.equal(50n);
-      
-      // Borrow more - up to 70%
-      const moreBorrow = toWei(2000);
-      await lending.connect(user1).borrow(await tokenB.getAddress(), moreBorrow);
-      
-      position = await lending.getPosition(user1.address);
-      console.log("   Updated tick (70% debt):", position.tick.toString());
-      expect(position.tick).to.equal(70n);
+      await lending.connect(user1).borrow(tokenId, borrowAmount);
+
+      let position = await lending.getPosition(tokenId);
+      console.log("   Tick range (50% debt): [", position.tickLower.toString(), ",", position.tickUpper.toString(), "]");
+
+      // tickLower should be less than tickUpper
+      expect(position.tickLower).to.be.lessThan(position.tickUpper);
+      // collateralPerTick should be set
+      expect(position.collateralPerTick).to.be.greaterThan(0);
     });
 
     it("Should prevent borrowing above collateral factor", async function () {
       const depositAmount = toWei(10); // $10,000
       await tokenA.connect(user1).approve(await lending.getAddress(), depositAmount);
-      await lending.connect(user1).deposit(await tokenA.getAddress(), depositAmount);
-      
+      await lending.connect(user1).mint(depositAmount);
+
+      const tokenId = 1;
+
       // Try to borrow $7,600 (76% - above 75% limit)
       const borrowAmount = toWei(7600);
       await expect(
-        lending.connect(user1).borrow(await tokenB.getAddress(), borrowAmount)
+        lending.connect(user1).borrow(tokenId, borrowAmount)
       ).to.be.revertedWith("Exceeds collateral factor");
-      
+
       console.log("   ✅ Correctly prevented over-borrowing (76% > 75% limit)");
     });
 
     it("Should allow repayment of debt", async function () {
-      // Setup: deposit and borrow
+      // Setup: mint and borrow
       const depositAmount = toWei(10);
       await tokenA.connect(user1).approve(await lending.getAddress(), depositAmount);
-      await lending.connect(user1).deposit(await tokenA.getAddress(), depositAmount);
-      
+      await lending.connect(user1).mint(depositAmount);
+
+      const tokenId = 1;
       const borrowAmount = toWei(5000);
-      await lending.connect(user1).borrow(await tokenB.getAddress(), borrowAmount);
-      
+      await lending.connect(user1).borrow(tokenId, borrowAmount);
+
       // Repay half
       const repayAmount = toWei(2500);
       await tokenB.connect(user1).approve(await lending.getAddress(), repayAmount);
-      await lending.connect(user1).repay(await tokenB.getAddress(), repayAmount);
-      
-      const position = await lending.getPosition(user1.address);
+      await lending.connect(user1).repay(tokenId, repayAmount);
+
+      const position = await lending.getPosition(tokenId);
       expect(position.debtAmount).to.equal(toWei(2500));
-      
+
       console.log("   Repaid:", fromWei(repayAmount), "Token B");
       console.log("   Remaining debt:", fromWei(position.debtAmount), "Token B");
-      console.log("   New tick:", position.tick.toString());
+      console.log("   Tick range: [", position.tickLower.toString(), ",", position.tickUpper.toString(), "]");
     });
 
     it("Should allow full repayment and withdrawal", async function () {
-      // Setup: deposit and borrow
+      // Setup: mint and borrow
       const depositAmount = toWei(10);
       await tokenA.connect(user1).approve(await lending.getAddress(), depositAmount);
-      await lending.connect(user1).deposit(await tokenA.getAddress(), depositAmount);
-      
+      await lending.connect(user1).mint(depositAmount);
+
+      const tokenId = 1;
       const borrowAmount = toWei(5000);
-      await lending.connect(user1).borrow(await tokenB.getAddress(), borrowAmount);
-      
+      await lending.connect(user1).borrow(tokenId, borrowAmount);
+
       // Full repayment
       await tokenB.connect(user1).approve(await lending.getAddress(), borrowAmount);
-      await lending.connect(user1).repay(await tokenB.getAddress(), borrowAmount);
-      
-      let position = await lending.getPosition(user1.address);
+      await lending.connect(user1).repay(tokenId, borrowAmount);
+
+      let position = await lending.getPosition(tokenId);
       expect(position.debtAmount).to.equal(0);
-      expect(position.tick).to.equal(0);
-      
+
       console.log("   ✅ Debt fully repaid");
-      
-      // Now withdraw collateral
-      await lending.connect(user1).withdraw(await tokenA.getAddress(), depositAmount);
-      
-      position = await lending.getPosition(user1.address);
+
+      // Now redeem collateral
+      await lending.connect(user1).redeem(tokenId, depositAmount);
+
+      position = await lending.getPosition(tokenId);
       expect(position.collateralAmount).to.equal(0);
-      
-      console.log("   ✅ Collateral fully withdrawn");
+
+      console.log("   ✅ Collateral fully redeemed");
+
+      // Burn the position NFT
+      await lending.connect(user1).burn(tokenId);
+      console.log("   ✅ Position NFT burned");
     });
   });
 
@@ -265,15 +297,16 @@ describe("Tick-Based Lending Protocol", function () {
     it("Should calculate health factor correctly", async function () {
       const depositAmount = toWei(10); // $10,000
       await tokenA.connect(user1).approve(await lending.getAddress(), depositAmount);
-      await lending.connect(user1).deposit(await tokenA.getAddress(), depositAmount);
-      
+      await lending.connect(user1).mint(depositAmount);
+
+      const tokenId = 1;
       const borrowAmount = toWei(5000); // $5,000
-      await lending.connect(user1).borrow(await tokenB.getAddress(), borrowAmount);
-      
-      const healthFactor = await lending.getHealthFactor(user1.address);
+      await lending.connect(user1).borrow(tokenId, borrowAmount);
+
+      const healthFactor = await lending.getHealthFactor(tokenId);
       // Health factor = collateral value / debt value = 10000 / 5000 = 2.0 (20000 in basis points)
       expect(healthFactor).to.equal(20000n);
-      
+
       console.log("   Health Factor:", (Number(healthFactor) / 10000).toFixed(2));
       console.log("   (2.0 = healthy, below 1.0 = underwater)");
     });
@@ -281,81 +314,81 @@ describe("Tick-Based Lending Protocol", function () {
     it("Should show available borrowing capacity", async function () {
       const depositAmount = toWei(10); // $10,000
       await tokenA.connect(user1).approve(await lending.getAddress(), depositAmount);
-      await lending.connect(user1).deposit(await tokenA.getAddress(), depositAmount);
-      
-      // Max borrow = $10,000 * 75% = $7,500
-      const available = await lending.getAvailableToBorrow(
-        user1.address,
-        await tokenB.getAddress()
-      );
-      
+      await lending.connect(user1).mint(depositAmount);
+
+      const tokenId = 1;
+
+      // Max borrow = $10,000 * 75% = $7,500 worth of Token B
+      const available = await lending.getAvailableToBorrow(tokenId);
+
       expect(available).to.equal(toWei(7500));
       console.log("   Max borrowable:", fromWei(available), "Token B ($7,500)");
-      
+
       // After borrowing $5,000
-      await lending.connect(user1).borrow(await tokenB.getAddress(), toWei(5000));
-      
-      const availableAfter = await lending.getAvailableToBorrow(
-        user1.address,
-        await tokenB.getAddress()
-      );
-      
+      await lending.connect(user1).borrow(tokenId, toWei(5000));
+
+      const availableAfter = await lending.getAvailableToBorrow(tokenId);
+
       expect(availableAfter).to.equal(toWei(2500));
       console.log("   Remaining capacity:", fromWei(availableAfter), "Token B ($2,500)");
     });
 
-    it("Should track tick data correctly", async function () {
-      // User 1: deposit and borrow (tick 50)
+    it("Should track tick info correctly", async function () {
+      // User 1: mint and borrow
       await tokenA.connect(user1).approve(await lending.getAddress(), toWei(10));
-      await lending.connect(user1).deposit(await tokenA.getAddress(), toWei(10));
-      await lending.connect(user1).borrow(await tokenB.getAddress(), toWei(5000));
-      
-      let tickData = await lending.getTickData(50);
-      expect(tickData.totalDebt).to.equal(toWei(5000));
-      expect(tickData.userCount).to.equal(1n);
-      
-      console.log("   Tick 50 - Total Debt:", fromWei(tickData.totalDebt), "Token B");
-      console.log("   Tick 50 - Users:", tickData.userCount.toString());
-      
-      // User 2: deposit and borrow (also tick 50)
+      await lending.connect(user1).mint(toWei(10));
+      const tokenId1 = 1;
+      await lending.connect(user1).borrow(tokenId1, toWei(5000));
+
+      let position1 = await lending.getPosition(tokenId1);
+      console.log("   Position 1 tick range: [", position1.tickLower.toString(), ",", position1.tickUpper.toString(), "]");
+      console.log("   Position 1 collateralPerTick:", position1.collateralPerTick.toString());
+
+      // Check tick info at tickLower
+      let tickInfo = await lending.getTickInfo(position1.tickLower);
+      expect(tickInfo.collateralAmount).to.be.greaterThan(0);
+      console.log("   Tick", position1.tickLower.toString(), "collateral:", tickInfo.collateralAmount.toString());
+
+      // User 2: mint and borrow same amounts (same tick range)
       await tokenA.connect(user2).approve(await lending.getAddress(), toWei(10));
-      await lending.connect(user2).deposit(await tokenA.getAddress(), toWei(10));
-      await lending.connect(user2).borrow(await tokenB.getAddress(), toWei(5000));
-      
-      tickData = await lending.getTickData(50);
-      expect(tickData.totalDebt).to.equal(toWei(10000));
-      expect(tickData.userCount).to.equal(2n);
-      
-      console.log("   Tick 50 - Total Debt (2 users):", fromWei(tickData.totalDebt), "Token B");
-      console.log("   Tick 50 - Users:", tickData.userCount.toString());
+      await lending.connect(user2).mint(toWei(10));
+      const tokenId2 = 2;
+      await lending.connect(user2).borrow(tokenId2, toWei(5000));
+
+      // Tick info should have doubled collateral
+      let tickInfoAfter = await lending.getTickInfo(position1.tickLower);
+      expect(tickInfoAfter.collateralAmount).to.equal(tickInfo.collateralAmount * 2n);
+      console.log("   Tick", position1.tickLower.toString(), "collateral (2 users):", tickInfoAfter.collateralAmount.toString());
     });
   });
 
   describe("🎯 Complete User Journey", function () {
     it("Should handle a complete lending cycle", async function () {
       console.log("\n   === Complete Lending Cycle ===");
-      
-      // 1. User deposits collateral
-      console.log("\n   1️⃣ Depositing collateral...");
+
+      // 1. User mints position with collateral
+      console.log("\n   1️⃣ Minting position with collateral...");
       const depositAmount = toWei(10); // 10 Token A = $10,000
       await tokenA.connect(user1).approve(await lending.getAddress(), depositAmount);
-      await lending.connect(user1).deposit(await tokenA.getAddress(), depositAmount);
+      await lending.connect(user1).mint(depositAmount);
+      const tokenId = 1;
+      console.log("      Minted position NFT #" + tokenId);
       console.log("      Deposited: 10 Token A ($10,000)");
-      
-      let position = await lending.getPosition(user1.address);
+
+      let position = await lending.getPosition(tokenId);
       console.log("      Collateral:", fromWei(position.collateralAmount), "Token A");
-      
+
       // 2. User borrows
       console.log("\n   2️⃣ Borrowing...");
       const borrowAmount = toWei(6000); // $6,000 (60% utilization)
-      await lending.connect(user1).borrow(await tokenB.getAddress(), borrowAmount);
+      await lending.connect(user1).borrow(tokenId, borrowAmount);
       console.log("      Borrowed: 6000 Token B ($6,000)");
-      
-      position = await lending.getPosition(user1.address);
+
+      position = await lending.getPosition(tokenId);
       console.log("      Debt:", fromWei(position.debtAmount), "Token B");
-      console.log("      Tick:", position.tick.toString());
-      console.log("      Health Factor:", (Number(await lending.getHealthFactor(user1.address)) / 10000).toFixed(2));
-      
+      console.log("      Tick range: [", position.tickLower.toString(), ",", position.tickUpper.toString(), "]");
+      console.log("      Health Factor:", (Number(await lending.getHealthFactor(tokenId)) / 10000).toFixed(2));
+
       // 3. User uses borrowed funds (e.g., swap on DEX)
       console.log("\n   3️⃣ Using borrowed funds on DEX...");
       await tokenB.connect(user1).approve(await dex.getAddress(), toWei(1000));
@@ -365,36 +398,41 @@ describe("Tick-Based Lending Protocol", function () {
         toWei(1000)
       );
       console.log("      Swapped 1000 Token B for 1 Token A");
-      
+
       // 4. Partial repayment
       console.log("\n   4️⃣ Partial repayment...");
       const repayAmount = toWei(3000);
       await tokenB.connect(user1).approve(await lending.getAddress(), repayAmount);
-      await lending.connect(user1).repay(await tokenB.getAddress(), repayAmount);
+      await lending.connect(user1).repay(tokenId, repayAmount);
       console.log("      Repaid: 3000 Token B");
-      
-      position = await lending.getPosition(user1.address);
+
+      position = await lending.getPosition(tokenId);
       console.log("      Remaining debt:", fromWei(position.debtAmount), "Token B");
-      console.log("      New tick:", position.tick.toString());
-      console.log("      New Health Factor:", (Number(await lending.getHealthFactor(user1.address)) / 10000).toFixed(2));
-      
+      console.log("      Tick range: [", position.tickLower.toString(), ",", position.tickUpper.toString(), "]");
+      console.log("      New Health Factor:", (Number(await lending.getHealthFactor(tokenId)) / 10000).toFixed(2));
+
       // 5. Final repayment
       console.log("\n   5️⃣ Final repayment...");
       await tokenB.connect(user1).approve(await lending.getAddress(), toWei(10000));
-      await lending.connect(user1).repay(await tokenB.getAddress(), toWei(10000));
-      
-      position = await lending.getPosition(user1.address);
+      await lending.connect(user1).repay(tokenId, toWei(10000));
+
+      position = await lending.getPosition(tokenId);
       console.log("      Debt fully repaid!");
       console.log("      Remaining debt:", fromWei(position.debtAmount));
-      
-      // 6. Withdraw collateral
-      console.log("\n   6️⃣ Withdrawing collateral...");
-      await lending.connect(user1).withdraw(await tokenA.getAddress(), depositAmount);
-      
-      position = await lending.getPosition(user1.address);
-      console.log("      Collateral withdrawn!");
+
+      // 6. Redeem collateral
+      console.log("\n   6️⃣ Redeeming collateral...");
+      await lending.connect(user1).redeem(tokenId, depositAmount);
+
+      position = await lending.getPosition(tokenId);
+      console.log("      Collateral redeemed!");
       console.log("      Remaining collateral:", fromWei(position.collateralAmount));
-      
+
+      // 7. Burn position NFT
+      console.log("\n   7️⃣ Burning position NFT...");
+      await lending.connect(user1).burn(tokenId);
+      console.log("      Position NFT burned!");
+
       console.log("\n   ✅ Complete cycle successful!");
     });
   });

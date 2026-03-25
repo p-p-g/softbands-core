@@ -111,9 +111,6 @@ contract TickLendingProtocol {
     /// @notice Tick data: tick -> TickInfo  
     mapping(int24 => TickInfo) public ticks;
     
-    /// @notice Protocol liquidity pools: token -> available amount
-    mapping(address => uint256) public liquidityPool;
-    
     // ============ Events ============
     
     event PositionCreated(uint256 indexed tokenId, address indexed owner, address indexed token, uint256 amount);
@@ -314,21 +311,6 @@ contract TickLendingProtocol {
     // ============ Liquidity Provider Functions ============
     
     /**
-     * @notice Supply liquidity to the protocol for borrowing
-     * @param amount The amount to supply
-     */
-    function supply(uint256 amount) external {
-        require(amount > 0, "Amount must be greater than 0");
-        require(
-            IERC20(BORROW_TOKEN).transferFrom(msg.sender, address(this), amount),
-            "Transfer failed"
-        );
-        
-        liquidityPool[BORROW_TOKEN] += amount;
-        emit LiquidityAdded(BORROW_TOKEN, amount);
-    }
-    
-    /**
      * @notice Rebalance protocol state based on current oracle price
      * @dev Swaps collateral for debt or vice versa when crossing ticks
      */
@@ -398,58 +380,6 @@ contract TickLendingProtocol {
         // activeLiquidity can be calculated from total collateral at current tick
         state.activeLiquidity = ticks[newCurrentTick].collateralAmount;
     }
-    
-    // ============ Internal Functions ============
-
-    // /**
-    //  * @notice Calculate current position value considering soft liquidation
-    //  * @dev Uses current market price from oracle, not position's debt/collateral
-    //  * @param tokenId The position NFT ID
-    //  * @return currentDebt Remaining debt after soft liquidation
-    //  * @return currentCollateral Remaining collateral after soft liquidation
-    //  */
-    // function _calculateCurrentPositionValueDONTUSETHATISWRONG(uint256 tokenId) 
-    //     internal 
-    //     view 
-    //     returns (uint256 currentDebt, uint256 currentCollateral) 
-    // {
-
-
-    //     Position memory position = positions[tokenId];
-        
-    //     if (position.debtAmount == 0) {
-    //         return (0, position.collateralAmount);
-    //     }
-        
-    //     // Get current market price ratio from oracle
-    //     uint256 collateralPrice = oracle.getPrice(COLLATERAL_TOKEN);
-    //     uint256 borrowPrice = oracle.getPrice(BORROW_TOKEN);
-    //     uint256 currentRatio = (borrowPrice * TickMath.ZERO_TICK_SCALED_RATIO) / collateralPrice;
-
-    //     // Get tick boundary ratios
-    //     uint256 ratioAtLower = TickMath.getRatioAtTick(position.tickLower);
-    //     uint256 ratioAtUpper = TickMath.getRatioAtTick(position.tickUpper + 1);
-
-    //     if (currentRatio < ratioAtLower) {
-    //         // Market price healthy: full position remains
-    //         return (position.debtAmount, position.collateralAmount);
-    //     } else if (currentRatio > ratioAtUpper) {
-    //         // Market price above range: fully liquidated
-    //         return (0, 0);
-    //     } else {
-    //         // THIS PART IS WRONG (VERY WRONG)
-    //         // Market price in soft liquidation range
-    //         uint256 rangeSize = ratioAtUpper - ratioAtLower;
-    //         uint256 progress = currentRatio - ratioAtLower;
-    //         uint256 liquidatedPortion = (progress * PRICE_PRECISION) / rangeSize;
-    //         uint256 remainingPortion = PRICE_PRECISION - liquidatedPortion;
-            
-    //         return (
-    //             (position.debtAmount * remainingPortion) / PRICE_PRECISION,
-    //             (position.collateralAmount * remainingPortion) / PRICE_PRECISION
-    //         );
-    //     }
-    // }
     
     /**
      * @notice Calculate tick range based on position's actual collateral and debt

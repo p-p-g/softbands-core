@@ -25,12 +25,18 @@ describe("NFT-Based Tick Lending Protocol", function () {
     oracle = await SimpleOracle.deploy();
     await oracle.waitForDeployment();
 
+    // Deploy DEX
+    const SimpleDEX = await ethers.getContractFactory("SimpleDEX");
+    const dex = await SimpleDEX.deploy(await oracle.getAddress());
+    await dex.waitForDeployment();
+
     // Deploy Lending Protocol with fixed collateral (tokenA) and borrow (tokenB) tokens
     const TickLendingProtocol = await ethers.getContractFactory("TickLendingProtocol");
     lending = await TickLendingProtocol.deploy(
       await oracle.getAddress(),
       await tokenA.getAddress(),
-      await tokenB.getAddress()
+      await tokenB.getAddress(),
+      await dex.getAddress()
     );
     await lending.waitForDeployment();
     
@@ -50,7 +56,7 @@ describe("NFT-Based Tick Lending Protocol", function () {
 
     // Setup protocol liquidity
     await tokenB.approve(await lending.getAddress(), toWei(10000000));
-    await lending.supply(toWei(1000000));
+    // await lending.supply(toWei(1000000));
 
     // Distribute tokens to users
     await tokenA.transfer(user1.address, toWei(100));

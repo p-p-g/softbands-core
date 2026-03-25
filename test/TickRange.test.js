@@ -25,9 +25,19 @@ describe("Tick Range Lending Protocol", function () {
     oracle = await SimpleOracle.deploy();
     await oracle.waitForDeployment();
 
+    // Deploy DEX
+    const SimpleDEX = await ethers.getContractFactory("SimpleDEX");
+    const dex = await SimpleDEX.deploy(await oracle.getAddress());
+    await dex.waitForDeployment();
+
     // Deploy Lending Protocol
     const TickLendingProtocol = await ethers.getContractFactory("TickLendingProtocol");
-    lending = await TickLendingProtocol.deploy(await oracle.getAddress());
+    lending = await TickLendingProtocol.deploy(
+      await oracle.getAddress(),
+      await tokenA.getAddress(),
+      await tokenB.getAddress(),
+      await dex.getAddress()
+    );
     await lending.waitForDeployment();
 
     // Setup prices: Token A = $1000 (ETH-like), Token B = $1 (USDC-like)
@@ -36,7 +46,7 @@ describe("Tick Range Lending Protocol", function () {
 
     // Setup protocol liquidity
     await tokenB.approve(await lending.getAddress(), toWei(10000000));
-    await lending.addProtocolLiquidity(await tokenB.getAddress(), toWei(1000000));
+    // await lending.addProtocolLiquidity(await tokenB.getAddress(), toWei(1000000));
 
     // Distribute tokens to user
     await tokenA.transfer(user1.address, toWei(100));
