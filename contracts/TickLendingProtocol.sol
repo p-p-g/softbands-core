@@ -82,6 +82,7 @@ contract TickLendingProtocol {
     struct TickInfo {
         uint128 collateralAmount;  // Collateral tokens at this tick
         uint128 debtAmount;        // Debt tokens at this tick
+        uint256 swapPriceRatio;    // 1e18 = no loss. Compounds on each sell/buyback.
     }
     
     /**
@@ -109,8 +110,11 @@ contract TickLendingProtocol {
     /// @notice NFT positions: tokenId -> Position
     mapping(uint256 => Position) public positions;
     
-    /// @notice Tick data: tick -> TickInfo  
+    /// @notice Tick data: tick -> TickInfo
     mapping(int24 => TickInfo) public ticks;
+
+    /// @notice Per-position swap ratio snapshots: tokenId -> tick -> swapPriceRatio at creation
+    mapping(uint256 => mapping(int24 => uint256)) public positionSwapSnapshots;
     
     // ============ Events ============
     
@@ -177,18 +181,14 @@ contract TickLendingProtocol {
     function _destructPosition(uint256 tokenId) internal {
         require(positionNFT.ownerOf(tokenId) == msg.sender, "Not position owner");
         Position storage position = positions[tokenId];
-        
+
         if (position.collateralAmount > 0 && position.debtAmount > 0){
             require(position.tickUpper < state.currentTick);
-            removeSpreadedCollateral(position);
+            removeSpreadedCollateral(tokenId, position);
         }
-        // emit PositionConstructed(tokenId, msg.sender, COLLATERAL_TOKEN, amount);
     }
 
-    function _constructPosition(uint256 collateralAmount, uint256 debtAmount) internal returns (Position memory position) {
-        // Position memory position = Position();
-        // check if it сollaterla is enough
-
+    function _constructPosition(uint256 tokenId, uint256 collateralAmount, uint256 debtAmount) internal returns (Position memory position) {
         position.collateralAmount = collateralAmount;
         position.debtAmount = debtAmount;
 
@@ -203,13 +203,11 @@ contract TickLendingProtocol {
             );
             require(tickUpper < state.currentTick, "current_tick entered safe lq zone. Unsupported yet");
 
-            // Update position with new tick range
             position.tickLower = tickLower;
             position.tickUpper = tickUpper;
             position.collateralPerTick = uint128(position.collateralAmount) / uint128(uint24(tickUpper - tickLower));
-            addSpreadedCollateral(position);
+            addSpreadedCollateral(tokenId, position);
         }
-        // emit PositionConstructed(tokenId, msg.sender, COLLATERAL_TOKEN, amount);
     }
     
     /**
@@ -227,17 +225,17 @@ contract TickLendingProtocol {
             "Transfer failed"
         );
         _destructPosition(tokenId);
-        positions[tokenId] = _constructPosition(position.collateralAmount + amount, position.debtAmount);
+        positions[tokenId] = _constructPosition(tokenId, position.collateralAmount + amount, position.debtAmount);
 
         emit PositionCreated(tokenId, msg.sender, COLLATERAL_TOKEN, amount);
     }
     
-    function removeSpreadedCollateral(Position memory position) internal{
-        _updateTickLiquidity(position.tickLower, position.tickUpper, position.collateralPerTick, false);
+    function removeSpreadedCollateral(uint256 tokenId, Position memory position) internal {
+        _updateTickLiquidity(tokenId, position.tickLower, position.tickUpper, position.collateralPerTick, false);
     }
 
-    function addSpreadedCollateral(Position memory position) internal {
-        _updateTickLiquidity(position.tickLower, position.tickUpper, position.collateralPerTick, true);
+    function addSpreadedCollateral(uint256 tokenId, Position memory position) internal {
+        _updateTickLiquidity(tokenId, position.tickLower, position.tickUpper, position.collateralPerTick, true);
     }
 
     /**
@@ -257,7 +255,7 @@ contract TickLendingProtocol {
         liquidityProvider.borrow(BORROW_TOKEN, amount, 2, 0, address(this));
         require(IERC20(BORROW_TOKEN).transfer(msg.sender, amount), "Transfer failed");
         _destructPosition(tokenId);
-        positions[tokenId] = _constructPosition(position.collateralAmount, position.debtAmount + amount);
+        positions[tokenId] = _constructPosition(tokenId, position.collateralAmount, position.debtAmount + amount);
         emit Borrowed(tokenId, BORROW_TOKEN, amount, 0, 0);
     }
     
@@ -283,7 +281,7 @@ contract TickLendingProtocol {
         IERC20(BORROW_TOKEN).approve(address(liquidityProvider), amount);
         liquidityProvider.repay(BORROW_TOKEN, amount, 2, address(this));
         _destructPosition(tokenId);
-        positions[tokenId] = _constructPosition(position.collateralAmount, position.debtAmount - amount);
+        positions[tokenId] = _constructPosition(tokenId, position.collateralAmount, position.debtAmount - amount);
         emit Repaid(tokenId, BORROW_TOKEN, amount);
     }
     
@@ -294,14 +292,15 @@ contract TickLendingProtocol {
      */
     function redeem(uint256 tokenId, uint256 amount) external {
         require(positionNFT.ownerOf(tokenId) == msg.sender, "Not position owner");
-        
+
         Position storage position = positions[tokenId];
-        require(position.collateralAmount > 0, "No collateral to withdraw");
-        require(position.collateralAmount >= amount, "Insufficient collateral");
+        uint256 realCollateral = this.getRealCollateral(tokenId);
+        require(realCollateral > 0, "No collateral to withdraw");
+        require(realCollateral >= amount, "Insufficient collateral");
 
         require(IERC20(COLLATERAL_TOKEN).transfer(msg.sender, amount), "Transfer failed");
         _destructPosition(tokenId);
-        positions[tokenId] = _constructPosition(position.collateralAmount - amount, position.debtAmount);
+        positions[tokenId] = _constructPosition(tokenId, position.collateralAmount - amount, position.debtAmount);
         emit Withdrawn(tokenId, COLLATERAL_TOKEN, amount);
     }
     
@@ -354,16 +353,21 @@ contract TickLendingProtocol {
             for (int24 tick = oldTick; tick < newCurrentTick; tick++) {
                 uint128 collateralToSell = ticks[tick].collateralAmount;
                 if (collateralToSell > 0) {
+                    // Track price-lag: sellCoeff = R_tick / R_actual
+                    uint256 R_T = TickMath.getRatioAtTick(int(tick));
+                    uint256 sellCoeff = (R_T * 1e18) / currentRatio;
+                    ticks[tick].swapPriceRatio = (ticks[tick].swapPriceRatio * sellCoeff) / 1e18;
+
                     // Approve DEX to spend collateral
                     IERC20(COLLATERAL_TOKEN).approve(address(dex), collateralToSell);
-                    
+
                     // Swap collateral for borrow tokens at oracle price
                     uint256 debtReceived = dex.swap(
                         COLLATERAL_TOKEN,
                         BORROW_TOKEN,
                         collateralToSell
                     );
-                    
+
                     // Update tick data
                     ticks[tick].collateralAmount = 0;  // Sold all collateral at this tick
                     ticks[tick].debtAmount += uint128(debtReceived);
@@ -374,16 +378,21 @@ contract TickLendingProtocol {
             for (int24 tick = newCurrentTick; tick < oldTick; tick++) {
                 uint128 debtToSell = ticks[tick].debtAmount;
                 if (debtToSell > 0) {
+                    // Track price-lag: buyCoeff = R_actual / R_tick
+                    uint256 R_T = TickMath.getRatioAtTick(int(tick));
+                    uint256 buyCoeff = (currentRatio * 1e18) / R_T;
+                    ticks[tick].swapPriceRatio = (ticks[tick].swapPriceRatio * buyCoeff) / 1e18;
+
                     // Approve DEX to spend debt tokens
                     IERC20(BORROW_TOKEN).approve(address(dex), debtToSell);
-                    
+
                     // Swap debt tokens for collateral at oracle price
                     uint256 collateralReceived = dex.swap(
                         BORROW_TOKEN,
                         COLLATERAL_TOKEN,
                         debtToSell
                     );
-                    
+
                     // Update tick data
                     ticks[tick].debtAmount = 0;  // Sold all debt at this tick
                     ticks[tick].collateralAmount += uint128(collateralReceived);
@@ -463,25 +472,39 @@ contract TickLendingProtocol {
      * @param add True to add, false to remove
      */
     function _updateTickLiquidity(
+        uint256 tokenId,
         int24 tickLower,
         int24 tickUpper,
         uint128 collateralAmount,
         bool add
     ) internal {
-        // Calculate number of ticks in range
         uint24 tickRange = uint24(tickUpper - tickLower);
         require(tickRange > 0, "Invalid tick range");
-        
-        // Distribute collateral evenly across the range
-        // When crossing each tick upward (price up), sell collateral for debt repayment
+
         uint128 collateralPerTick = collateralAmount / uint128(tickRange);
-        
-        // Distribute collateral across all ticks in range
+
         for (int24 tick = tickLower; tick <= tickUpper; tick++) {
             if (add) {
+                if (ticks[tick].swapPriceRatio == 0) {
+                    ticks[tick].swapPriceRatio = 1e18;
+                }
+                // Snapshot the current ratio for this position at this tick
+                positionSwapSnapshots[tokenId][tick] = ticks[tick].swapPriceRatio;
                 ticks[tick].collateralAmount += collateralPerTick;
             } else {
-                ticks[tick].collateralAmount -= collateralPerTick;
+                // Compute effective ratio: how much loss happened SINCE this position was created
+                uint256 snapshot = positionSwapSnapshots[tokenId][tick];
+                uint256 effectiveRatio;
+                if (snapshot == 0 || snapshot == ticks[tick].swapPriceRatio) {
+                    effectiveRatio = 1e18; // no change since creation
+                } else {
+                    effectiveRatio = (ticks[tick].swapPriceRatio * 1e18) / snapshot;
+                }
+                uint128 adjustedAmount = uint128((uint256(collateralPerTick) * effectiveRatio) / 1e18);
+                if (adjustedAmount > ticks[tick].collateralAmount) {
+                    adjustedAmount = ticks[tick].collateralAmount;
+                }
+                ticks[tick].collateralAmount -= adjustedAmount;
             }
         }
     }
@@ -511,6 +534,29 @@ contract TickLendingProtocol {
      */
     function getTickInfo(int24 tick) external view returns (TickInfo memory) {
         return ticks[tick];
+    }
+
+    /**
+     * @notice Calculate real collateral accounting for price-lag losses
+     * @param tokenId The position NFT ID
+     * @return The actual recoverable collateral amount
+     */
+    function getRealCollateral(uint256 tokenId) external view returns (uint256) {
+        Position memory pos = positions[tokenId];
+        if (pos.debtAmount == 0) return pos.collateralAmount;
+
+        uint256 realCollateral = 0;
+        for (int24 tick = pos.tickLower; tick <= pos.tickUpper; tick++) {
+            uint256 snapshot = positionSwapSnapshots[tokenId][tick];
+            uint256 effectiveRatio;
+            if (snapshot == 0 || snapshot == ticks[tick].swapPriceRatio) {
+                effectiveRatio = 1e18;
+            } else {
+                effectiveRatio = (ticks[tick].swapPriceRatio * 1e18) / snapshot;
+            }
+            realCollateral += (uint256(pos.collateralPerTick) * effectiveRatio) / 1e18;
+        }
+        return realCollateral;
     }
     
     /**

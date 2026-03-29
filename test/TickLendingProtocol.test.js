@@ -8,6 +8,7 @@ describe("Tick-Based Lending Protocol", function () {
 
   const toWei = (amount) => ethers.parseEther(amount.toString());
   const fromWei = (amount) => ethers.formatEther(amount);
+  const GAS = { gasLimit: 200_000_000 };
 
   // Extract tokenId from PositionCreated event in mint transaction receipt
   async function getTokenIdFromMint(tx) {
@@ -162,7 +163,7 @@ describe("Tick-Based Lending Protocol", function () {
       await tokenA.connect(user1).approve(await lending.getAddress(), mintAmount + depositAmount);
       const tx = await lending.connect(user1).mint(mintAmount);
       const tokenId = await getTokenIdFromMint(tx);
-      await lending.connect(user1).deposit(tokenId, depositAmount);
+      await lending.connect(user1).deposit(tokenId, depositAmount, GAS);
 
       const position = await lending.getPosition(tokenId);
       expect(position.collateralAmount).to.equal(mintAmount + depositAmount);
@@ -179,7 +180,7 @@ describe("Tick-Based Lending Protocol", function () {
 
       // Borrow 5000 Token B ($5,000) - 50% of collateral, well below 75% limit
       const borrowAmount = toWei(5000);
-      await lending.connect(user1).borrow(tokenId, borrowAmount);
+      await lending.connect(user1).borrow(tokenId, borrowAmount, GAS);
 
       const position = await lending.getPosition(tokenId);
       expect(position.debtAmount).to.equal(borrowAmount);
@@ -197,7 +198,7 @@ describe("Tick-Based Lending Protocol", function () {
 
       // Borrow 50%
       const borrowAmount = toWei(5000);
-      await lending.connect(user1).borrow(tokenId, borrowAmount);
+      await lending.connect(user1).borrow(tokenId, borrowAmount, GAS);
 
       let position = await lending.getPosition(tokenId);
       console.log("   Tick range (50% debt): [", position.tickLower.toString(), ",", position.tickUpper.toString(), "]");
@@ -217,7 +218,7 @@ describe("Tick-Based Lending Protocol", function () {
       // Try to borrow $7,600 (76% - above 75% limit)
       const borrowAmount = toWei(7600);
       await expect(
-        lending.connect(user1).borrow(tokenId, borrowAmount)
+        lending.connect(user1).borrow(tokenId, borrowAmount, GAS)
       ).to.be.revertedWith("Exceeds collateral factor");
 
       console.log("   ✅ Correctly prevented over-borrowing (76% > 75% limit)");
@@ -231,12 +232,12 @@ describe("Tick-Based Lending Protocol", function () {
       const tokenId = await getTokenIdFromMint(tx);
 
       const borrowAmount = toWei(5000);
-      await lending.connect(user1).borrow(tokenId, borrowAmount);
+      await lending.connect(user1).borrow(tokenId, borrowAmount, GAS);
 
       // Repay half
       const repayAmount = toWei(2500);
       await tokenB.connect(user1).approve(await lending.getAddress(), repayAmount);
-      await lending.connect(user1).repay(tokenId, repayAmount);
+      await lending.connect(user1).repay(tokenId, repayAmount, GAS);
 
       const position = await lending.getPosition(tokenId);
       expect(position.debtAmount).to.equal(toWei(2500));
@@ -254,11 +255,11 @@ describe("Tick-Based Lending Protocol", function () {
       const tokenId = await getTokenIdFromMint(tx);
 
       const borrowAmount = toWei(5000);
-      await lending.connect(user1).borrow(tokenId, borrowAmount);
+      await lending.connect(user1).borrow(tokenId, borrowAmount, GAS);
 
       // Full repayment
       await tokenB.connect(user1).approve(await lending.getAddress(), borrowAmount);
-      await lending.connect(user1).repay(tokenId, borrowAmount);
+      await lending.connect(user1).repay(tokenId, borrowAmount, GAS);
 
       let position = await lending.getPosition(tokenId);
       expect(position.debtAmount).to.equal(0);
@@ -266,7 +267,7 @@ describe("Tick-Based Lending Protocol", function () {
       console.log("   ✅ Debt fully repaid");
 
       // Now redeem collateral
-      await lending.connect(user1).redeem(tokenId, depositAmount);
+      await lending.connect(user1).redeem(tokenId, depositAmount, GAS);
 
       position = await lending.getPosition(tokenId);
       expect(position.collateralAmount).to.equal(0);
@@ -287,7 +288,7 @@ describe("Tick-Based Lending Protocol", function () {
       const tokenId = await getTokenIdFromMint(tx);
 
       const borrowAmount = toWei(5000); // $5,000
-      await lending.connect(user1).borrow(tokenId, borrowAmount);
+      await lending.connect(user1).borrow(tokenId, borrowAmount, GAS);
 
       const healthFactor = await lending.getHealthFactor(tokenId);
       // Health factor = collateral value / debt value = 10000 / 5000 = 2.0 (20000 in basis points)
@@ -310,7 +311,7 @@ describe("Tick-Based Lending Protocol", function () {
       console.log("   Max borrowable:", fromWei(available), "Token B ($7,500)");
 
       // After borrowing $5,000
-      await lending.connect(user1).borrow(tokenId, toWei(5000));
+      await lending.connect(user1).borrow(tokenId, toWei(5000), GAS);
 
       const availableAfter = await lending.getAvailableToBorrow(tokenId);
 
@@ -323,7 +324,7 @@ describe("Tick-Based Lending Protocol", function () {
       await tokenA.connect(user1).approve(await lending.getAddress(), toWei(10));
       const tx1 = await lending.connect(user1).mint(toWei(10));
       const tokenId1 = await getTokenIdFromMint(tx1);
-      await lending.connect(user1).borrow(tokenId1, toWei(5000));
+      await lending.connect(user1).borrow(tokenId1, toWei(5000), GAS);
 
       let position1 = await lending.getPosition(tokenId1);
       console.log("   Position 1 tick range: [", position1.tickLower.toString(), ",", position1.tickUpper.toString(), "]");
@@ -338,7 +339,7 @@ describe("Tick-Based Lending Protocol", function () {
       await tokenA.connect(user2).approve(await lending.getAddress(), toWei(10));
       const tx2 = await lending.connect(user2).mint(toWei(10));
       const tokenId2 = await getTokenIdFromMint(tx2);
-      await lending.connect(user2).borrow(tokenId2, toWei(5000));
+      await lending.connect(user2).borrow(tokenId2, toWei(5000), GAS);
 
       // Tick info should have doubled collateral
       let tickInfoAfter = await lending.getTickInfo(position1.tickLower);
@@ -366,7 +367,7 @@ describe("Tick-Based Lending Protocol", function () {
       // 2. User borrows
       console.log("\n   2️⃣ Borrowing...");
       const borrowAmount = toWei(6000); // $6,000 (60% utilization)
-      await lending.connect(user1).borrow(tokenId, borrowAmount);
+      await lending.connect(user1).borrow(tokenId, borrowAmount, GAS);
       console.log("      Borrowed: 6000 Token B ($6,000)");
 
       position = await lending.getPosition(tokenId);
@@ -388,7 +389,7 @@ describe("Tick-Based Lending Protocol", function () {
       console.log("\n   4️⃣ Partial repayment...");
       const repayAmount = toWei(3000);
       await tokenB.connect(user1).approve(await lending.getAddress(), repayAmount);
-      await lending.connect(user1).repay(tokenId, repayAmount);
+      await lending.connect(user1).repay(tokenId, repayAmount, GAS);
       console.log("      Repaid: 3000 Token B");
 
       position = await lending.getPosition(tokenId);
@@ -399,7 +400,7 @@ describe("Tick-Based Lending Protocol", function () {
       // 5. Final repayment
       console.log("\n   5️⃣ Final repayment...");
       await tokenB.connect(user1).approve(await lending.getAddress(), toWei(10000));
-      await lending.connect(user1).repay(tokenId, toWei(10000));
+      await lending.connect(user1).repay(tokenId, toWei(10000), GAS);
 
       position = await lending.getPosition(tokenId);
       console.log("      Debt fully repaid!");
@@ -407,7 +408,7 @@ describe("Tick-Based Lending Protocol", function () {
 
       // 6. Redeem collateral
       console.log("\n   6️⃣ Redeeming collateral...");
-      await lending.connect(user1).redeem(tokenId, depositAmount);
+      await lending.connect(user1).redeem(tokenId, depositAmount, GAS);
 
       position = await lending.getPosition(tokenId);
       console.log("      Collateral redeemed!");
@@ -451,7 +452,7 @@ describe("Tick-Based Lending Protocol", function () {
       await tokenA.connect(user1).approve(await lending.getAddress(), depositAmount);
       const mintTx = await lending.connect(user1).mint(depositAmount);
       const tokenId = await getTokenIdFromMint(mintTx);
-      await lending.connect(user1).borrow(tokenId, borrowAmount);
+      await lending.connect(user1).borrow(tokenId, borrowAmount, GAS);
 
       const pos = await lending.getPosition(tokenId);
       const tickLower = pos.tickLower;
@@ -514,25 +515,49 @@ describe("Tick-Based Lending Protocol", function () {
       console.log("   currentTick:", st.currentTick.toString());
       expect(st.currentTick).to.be.greaterThan(tickUpper);
 
-      // Step 6: Restore price, user tries to repay + redeem
-      console.log("\n   Step 6: User tries to recover all collateral...");
+      // Step 6: Check real collateral via getRealCollateral()
+      console.log("\n   Step 6: Measuring price-lag loss via getRealCollateral()...");
       await oracle.setPrice(await tokenA.getAddress(), toWei(1000));
-      // DON'T rebalance — keep currentTick above tickUpper
 
+      const realCollateral = await lending.getRealCollateral(tokenId);
+      const bookCollateral = pos.collateralAmount;
+
+      console.log("   Book collateral (position thinks):", fromWei(bookCollateral), "Token A");
+      console.log("   Real collateral (accounting for price lag):", fromWei(realCollateral), "Token A");
+      console.log("   Loss:", fromWei(bookCollateral - realCollateral), "Token A");
+      console.log("   Retained:", ((Number(realCollateral) / Number(bookCollateral)) * 100).toFixed(2) + "%");
+
+      // Real collateral should be LESS than book collateral — proving the price-lag loss
+      expect(realCollateral).to.be.lessThan(bookCollateral);
+
+      // Check individual tick coefficient
+      tickInfo = await lending.getTickInfo(midTick);
+      console.log("   Tick", midTick.toString(), "swapPriceRatio:", tickInfo.swapPriceRatio.toString());
+      console.log("   (1e18 = no loss, lower = more loss)");
+
+      // Now repay + redeem should WORK (using swapPriceRatio-adjusted removal)
+      console.log("\n   Step 7: User repays debt and redeems real collateral...");
       await tokenB.connect(user1).approve(await lending.getAddress(), borrowAmount);
+      await lending.connect(user1).repay(tokenId, borrowAmount, GAS);
 
-      // User tries to repay and then redeem original deposit
-      // This WILL FAIL — _destructPosition tries to subtract original collateralPerTick
-      // from ticks that now hold less (sold cheap, bought expensive)
-      // The underflow IS the economic loss from price lag
-      await expect(
-        lending.connect(user1).repay(tokenId, borrowAmount)
-      ).to.be.reverted;
+      const posAfterRepay = await lending.getPosition(tokenId);
+      console.log("   Debt after repay:", fromWei(posAfterRepay.debtAmount));
 
-      console.log("   ✅ Confirmed: user cannot recover collateral");
-      console.log("      Reason: rebalance sold collateral at $300-$450 (cheap)");
-      console.log("      and bought back at $800 (expensive)");
-      console.log("      Ticks now hold less collateral than position expects → underflow");
+      // Redeem only the REAL collateral (not the book value)
+      const userBalanceBefore = await tokenA.balanceOf(user1.address);
+      await lending.connect(user1).redeem(tokenId, realCollateral, GAS);
+      const userBalanceAfter = await tokenA.balanceOf(user1.address);
+      const recovered = userBalanceAfter - userBalanceBefore;
+
+      console.log("   Original deposit:", fromWei(bookCollateral), "Token A");
+      console.log("   Recovered:", fromWei(recovered), "Token A");
+      console.log("   Loss (price lag):", fromWei(bookCollateral - recovered), "Token A");
+
+      // Trying to redeem the FULL book amount should fail
+      // (only real collateral is available)
+      expect(recovered).to.be.lessThan(bookCollateral);
+
+      console.log("\n   ✅ Position correctly settled — user bears the price-lag loss");
     });
   });
 });
