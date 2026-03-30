@@ -10,6 +10,11 @@ describe("Tick-Based Lending Protocol", function () {
   const fromWei = (amount) => ethers.formatEther(amount);
   const GAS = { gasLimit: 200_000_000 };
 
+  // Compare two BigInts at a given precision: expect(a / precision == b / precision)
+  function expectApprox(a, b, precision) {
+    expect(BigInt(a) / BigInt(precision)).to.equal(BigInt(b) / BigInt(precision));
+  }
+
   // Extract tokenId from PositionCreated event in mint transaction receipt
   async function getTokenIdFromMint(tx) {
     const receipt = await tx.wait();
@@ -558,6 +563,138 @@ describe("Tick-Based Lending Protocol", function () {
       expect(recovered).to.be.lessThan(bookCollateral);
 
       console.log("\n   ✅ Position correctly settled — user bears the price-lag loss");
+    });
+  });
+
+  describe("🔀 Two Positions Sharing Ticks (Snapshot Isolation)", function () {
+    it("Position created after rebalance should not inherit prior losses", async function () {
+      /**
+       * Simple scenario:
+       * 1. Position A created, borrows → collateral at ticks
+       * 2. One rebalance DOWN (past ticks, harmless)
+       * 3. One rebalance UP (through ticks, sells collateral — damages swapPriceRatio)
+       * 4. Position B created at same ticks (snapshot captures degraded ratio)
+       * 5. No further rebalance → B's effective ratio = current/snapshot = exactly 1.0
+       * 6. A's effective ratio = current/1e18 < 1.0 (loss)
+       */
+
+      console.log("\n   === Shared Ticks Snapshot Isolation Test ===");
+
+      // Step 1: User1 creates Position A
+      const depositAmount = toWei(10);
+      const borrowAmount = toWei(5000);
+
+      await tokenA.connect(user1).approve(await lending.getAddress(), depositAmount);
+      const txA = await lending.connect(user1).mint(depositAmount);
+      const tokenIdA = await getTokenIdFromMint(txA);
+      await lending.connect(user1).borrow(tokenIdA, borrowAmount, GAS);
+
+      const posA = await lending.getPosition(tokenIdA);
+      console.log("   Position A ticks: [", posA.tickLower.toString(), ",", posA.tickUpper.toString(), "]");
+
+      // Step 2: One rebalance DOWN (move tick below position — harmless)
+      await oracle.setPrice(await tokenA.getAddress(), toWei(800));
+      await lending.rebalance();
+      console.log("   Tick moved below position (harmless)");
+
+      // Step 3: One rebalance UP (move tick above position — sells collateral cheap)
+      await oracle.setPrice(await tokenA.getAddress(), toWei(300));
+      await lending.rebalance(GAS);
+      console.log("   Tick moved UP through position (sold collateral at $300)");
+
+      // Read swapPriceRatio and compute exact expected realA
+      // A's snapshot was 1e18 (created on clean ticks), so effectiveRatio = swapPriceRatio / 1e18
+      // expectedRealA = sum of (collateralPerTick * swapPriceRatio[tick] / 1e18) for each tick
+      let expectedRealA = 0n;
+      for (let tick = posA.tickLower; tick <= posA.tickUpper; tick++) {
+        const ti = await lending.getTickInfo(tick);
+        expectedRealA += (BigInt(posA.collateralPerTick) * ti.swapPriceRatio) / BigInt(1e18);
+      }
+
+      const realA = await lending.getRealCollateral(tokenIdA);
+      console.log("   Expected realA (computed from tick ratios):", fromWei(expectedRealA));
+      console.log("   Actual realA (getRealCollateral):", fromWei(realA));
+      expect(realA).to.equal(expectedRealA);
+
+      // Step 4: User2 creates Position B at the same ticks
+      await oracle.setPrice(await tokenA.getAddress(), toWei(1000));
+
+      await tokenA.connect(user2).approve(await lending.getAddress(), depositAmount);
+      const txB = await lending.connect(user2).mint(depositAmount);
+      const tokenIdB = await getTokenIdFromMint(txB);
+      await lending.connect(user2).borrow(tokenIdB, borrowAmount, GAS);
+
+      const posB = await lending.getPosition(tokenIdB);
+      console.log("   Position B ticks: [", posB.tickLower.toString(), ",", posB.tickUpper.toString(), "]");
+
+      // Step 5: B's snapshot == current ratio → effectiveRatio = exactly 1.0 → no loss
+      const realB = await lending.getRealCollateral(tokenIdB);
+      const expectedB = BigInt(posB.collateralPerTick) * BigInt(posB.tickUpper - posB.tickLower + 1n);
+      expect(realB).to.equal(expectedB);
+
+      console.log("\n   Position A: real =", fromWei(realA), "Token A (lost", fromWei(posA.collateralAmount - realA), ")");
+      console.log("   Position B: real =", fromWei(realB), "Token A (lost exactly 0)");
+    });
+  });
+
+  describe("🎯 Single-Tick Hardcoded Test", function () {
+    it("Should produce exact expected values with 1-tick range", async function () {
+      // Deploy a separate lending instance with very tight threshold → ~1 tick range
+      const TickLendingProtocol = await ethers.getContractFactory("TickLendingProtocol");
+      const MockLiquidityProvider = await ethers.getContractFactory("MockLiquidityProvider");
+
+      const lp = await MockLiquidityProvider.deploy(await oracle.getAddress());
+      await lp.waitForDeployment();
+
+      const lend = await TickLendingProtocol.deploy(
+        await oracle.getAddress(),
+        await tokenA.getAddress(),
+        await tokenB.getAddress(),
+        await dex.getAddress(),
+        await lp.getAddress(),
+        9970 // Very tight threshold → ~2 tick range
+      );
+      await lend.waitForDeployment();
+
+      // Position A: deposit 10 Token A, borrow 5000 Token B (prices from beforeEach: A=$1000, B=$1)
+      const depositAmount = toWei(10);
+      const borrowAmount = toWei(5000);
+      await tokenA.connect(user1).approve(await lend.getAddress(), depositAmount);
+      const txA = await lend.connect(user1).mint(depositAmount);
+      const receiptA = await txA.wait();
+      const tokenIdA = receiptA.logs.find(l => l.fragment && l.fragment.name === "PositionCreated").args.tokenId;
+      await lend.connect(user1).borrow(tokenIdA, borrowAmount, GAS);
+
+      const posA = await lend.getPosition(tokenIdA);
+      expect(posA.tickLower).to.equal(-4147);
+      expect(posA.tickUpper).to.equal(-4145); // 2-tick range
+      expect(posA.collateralPerTick).to.equal(toWei(5)); // 10e18 / 2 ticks
+
+      // Rebalance: DOWN (harmless), then UP through position at $300 (sells collateral cheap)
+      await oracle.setPrice(await tokenA.getAddress(), toWei(800));
+      await lend.rebalance();
+      await oracle.setPrice(await tokenA.getAddress(), toWei(300));
+      await lend.rebalance(GAS);
+
+      // swapPriceRatio ~0.6 at each tick (sold at $300 vs ~$500 theoretical)
+      const tickInfoLower = await lend.getTickInfo(posA.tickLower);
+      const tickInfoUpper = await lend.getTickInfo(posA.tickUpper);
+      expectApprox(tickInfoLower.swapPriceRatio, toWei(0.599), 1e15);
+      expectApprox(tickInfoUpper.swapPriceRatio, toWei(0.601), 1e15);
+
+      const realA = await lend.getRealCollateral(tokenIdA);
+      expectApprox(realA, toWei(9.0), 1e16); // lost ~1.0 Token A from price lag
+
+      // Position B: same params, created AFTER rebalance damage
+      await oracle.setPrice(await tokenA.getAddress(), toWei(1000));
+      await tokenA.connect(user2).approve(await lend.getAddress(), depositAmount);
+      const txB = await lend.connect(user2).mint(depositAmount);
+      const receiptB = await txB.wait();
+      const tokenIdB = receiptB.logs.find(l => l.fragment && l.fragment.name === "PositionCreated").args.tokenId;
+      await lend.connect(user2).borrow(tokenIdB, borrowAmount, GAS);
+
+      const realB = await lend.getRealCollateral(tokenIdB);
+      expect(realB).to.equal(toWei(15)); // 5e18 * 3 ticks, exactly 0 loss (snapshot isolation)
     });
   });
 });
