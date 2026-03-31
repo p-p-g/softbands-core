@@ -629,8 +629,7 @@ describe("Tick-Based Lending Protocol", function () {
 
       // Step 5: B's snapshot == current ratio → effectiveRatio = exactly 1.0 → no loss
       const realB = await lending.getRealCollateral(tokenIdB);
-      const expectedB = BigInt(posB.collateralPerTick) * BigInt(posB.tickUpper - posB.tickLower + 1n);
-      expect(realB).to.equal(expectedB);
+      expect(realB).to.equal(posB.collateralAmount); // capped at book value, 0 loss
 
       console.log("\n   Position A: real =", fromWei(realA), "Token A (lost", fromWei(posA.collateralAmount - realA), ")");
       console.log("   Position B: real =", fromWei(realB), "Token A (lost exactly 0)");
@@ -694,7 +693,48 @@ describe("Tick-Based Lending Protocol", function () {
       await lend.connect(user2).borrow(tokenIdB, borrowAmount, GAS);
 
       const realB = await lend.getRealCollateral(tokenIdB);
-      expect(realB).to.equal(toWei(15)); // 5e18 * 3 ticks, exactly 0 loss (snapshot isolation)
+      const posBB = await lend.getPosition(tokenIdB);
+      expect(realB).to.equal(posBB.collateralAmount); // capped at book value, 0 loss
+    });
+  });
+
+  describe("✅ Deposit on Half-Liquidated Position", function () {
+    it("Should allow deposit and use real collateral for reconstruction", async function () {
+      await tokenA.connect(user1).approve(await lending.getAddress(), toWei(100));
+      const tx = await lending.connect(user1).mint(toWei(10));
+      const tokenId = await getTokenIdFromMint(tx);
+      await lending.connect(user1).borrow(tokenId, toWei(5000), GAS);
+
+      const pos = await lending.getPosition(tokenId);
+      const realBefore = await lending.getRealCollateral(tokenId);
+
+      // Rebalance to MIDDLE of position range — half-liquidation
+      await oracle.setPrice(await tokenA.getAddress(), toWei(800));
+      await lending.rebalance();
+      await oracle.setPrice(await tokenA.getAddress(), toWei(450));
+      await lending.rebalance(GAS);
+
+      const st = await lending.state();
+      expect(st.currentTick).to.be.greaterThan(pos.tickLower); // inside range
+      expect(st.currentTick).to.be.lessThan(pos.tickUpper);
+
+      // Real collateral is now less than book value (some ticks liquidated)
+      const realAfterRebalance = await lending.getRealCollateral(tokenId);
+      expect(realAfterRebalance).to.be.lessThan(realBefore);
+
+      // Deposit 5 more Token A at current price ($450)
+      // Don't change oracle price — currentTick must stay where it is
+      // The new tick range (computed from realCollateral+5 at $450 prices) should fit below currentTick
+      await lending.connect(user1).deposit(tokenId, toWei(5), GAS);
+
+      const posAfter = await lending.getPosition(tokenId);
+      const realAfterDeposit = await lending.getRealCollateral(tokenId);
+
+      // Book collateral should be realCollateral + 5 (not old book + 5)
+      expectApprox(posAfter.collateralAmount, realAfterRebalance + toWei(5), 1e15);
+
+      // Real collateral after deposit should also reflect the new amount
+      expectApprox(realAfterDeposit, realAfterRebalance + toWei(5), 1e15);
     });
   });
 });

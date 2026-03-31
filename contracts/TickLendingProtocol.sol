@@ -183,7 +183,6 @@ contract TickLendingProtocol {
         Position storage position = positions[tokenId];
 
         if (position.collateralAmount > 0 && position.debtAmount > 0){
-            require(position.tickUpper < state.currentTick);
             removeSpreadedCollateral(tokenId, position);
         }
     }
@@ -201,7 +200,7 @@ contract TickLendingProtocol {
                     position.collateralAmount,
                     position.debtAmount
             );
-            require(tickUpper < state.currentTick, "current_tick entered safe lq zone. Unsupported yet");
+            // Note: tickUpper may be >= currentTick for half-liquidated positions being reconstructed
 
             position.tickLower = tickLower;
             position.tickUpper = tickUpper;
@@ -218,14 +217,15 @@ contract TickLendingProtocol {
     function deposit(uint256 tokenId, uint256 amount) external {
         require(positionNFT.ownerOf(tokenId) == msg.sender, "Not position owner");
         require(amount > 0, "Amount must be greater than 0");
-        
+
         Position storage position = positions[tokenId];
+        uint256 realCollateral = this.getRealCollateral(tokenId);
         require(
             IERC20(COLLATERAL_TOKEN).transferFrom(msg.sender, address(this), amount),
             "Transfer failed"
         );
         _destructPosition(tokenId);
-        positions[tokenId] = _constructPosition(tokenId, position.collateralAmount + amount, position.debtAmount);
+        positions[tokenId] = _constructPosition(tokenId, realCollateral + amount, position.debtAmount);
 
         emit PositionCreated(tokenId, msg.sender, COLLATERAL_TOKEN, amount);
     }
@@ -251,11 +251,12 @@ contract TickLendingProtocol {
         // require(liquidityPool[BORROW_TOKEN] >= amount, "Insufficient protocol liquidity");
 
         Position storage position = positions[tokenId];
+        uint256 realCollateral = this.getRealCollateral(tokenId);
         // Borrow from liquidity provider (AAVE-compatible), then forward to user
         liquidityProvider.borrow(BORROW_TOKEN, amount, 2, 0, address(this));
         require(IERC20(BORROW_TOKEN).transfer(msg.sender, amount), "Transfer failed");
         _destructPosition(tokenId);
-        positions[tokenId] = _constructPosition(tokenId, position.collateralAmount, position.debtAmount + amount);
+        positions[tokenId] = _constructPosition(tokenId, realCollateral, position.debtAmount + amount);
         emit Borrowed(tokenId, BORROW_TOKEN, amount, 0, 0);
     }
     
@@ -268,11 +269,12 @@ contract TickLendingProtocol {
         require(positionNFT.ownerOf(tokenId) == msg.sender, "Not position owner");
         Position storage position = positions[tokenId];
         require(position.debtAmount > 0, "No debt to repay");
-        
+
         if (amount >= position.debtAmount) {
             amount = position.debtAmount;
         }
         require(amount > 0, "Amount must be greater than 0");
+        uint256 realCollateral = this.getRealCollateral(tokenId);
         require(
             IERC20(BORROW_TOKEN).transferFrom(msg.sender, address(this), amount),
             "Transfer failed"
@@ -281,7 +283,7 @@ contract TickLendingProtocol {
         IERC20(BORROW_TOKEN).approve(address(liquidityProvider), amount);
         liquidityProvider.repay(BORROW_TOKEN, amount, 2, address(this));
         _destructPosition(tokenId);
-        positions[tokenId] = _constructPosition(tokenId, position.collateralAmount, position.debtAmount - amount);
+        positions[tokenId] = _constructPosition(tokenId, realCollateral, position.debtAmount - amount);
         emit Repaid(tokenId, BORROW_TOKEN, amount);
     }
     
@@ -300,7 +302,8 @@ contract TickLendingProtocol {
 
         require(IERC20(COLLATERAL_TOKEN).transfer(msg.sender, amount), "Transfer failed");
         _destructPosition(tokenId);
-        positions[tokenId] = _constructPosition(tokenId, position.collateralAmount - amount, position.debtAmount);
+        uint256 remainingCollateral = amount >= realCollateral ? 0 : realCollateral - amount;
+        positions[tokenId] = _constructPosition(tokenId, remainingCollateral, position.debtAmount);
         emit Withdrawn(tokenId, COLLATERAL_TOKEN, amount);
     }
     
@@ -555,6 +558,10 @@ contract TickLendingProtocol {
                 effectiveRatio = (ticks[tick].swapPriceRatio * 1e18) / snapshot;
             }
             realCollateral += (uint256(pos.collateralPerTick) * effectiveRatio) / 1e18;
+        }
+        // Cap at book value (tick rounding can produce slightly more)
+        if (realCollateral > pos.collateralAmount) {
+            realCollateral = pos.collateralAmount;
         }
         return realCollateral;
     }
