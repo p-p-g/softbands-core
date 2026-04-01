@@ -1,0 +1,43 @@
+.connectBtn {
+  background: var(--accent);
+  color: #fff;
+  padding: 10px 24px;
+  font-size: 14px;
+}
+
+.connectBtn:hover {
+  background: var(--accent-hover);
+}
+
+.wallet {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.address {
+  background: var(--bg-card);
+  padding: 8px 14px;
+  border-radius: var(--radius);
+  font-family: monospace;
+  font-size: 13px;
+  border: 1px solid var(--border);
+}
+
+.disconnectBtn {
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  padding: 8px 16px;
+  font-size: 13px;
+}
+
+.disconnectBtn:hover {
+  border-color: var(--red);
+  color: var(--red);
+}
+
+.warning {
+  color: var(--yellow);
+  font-size: 12px;
+}

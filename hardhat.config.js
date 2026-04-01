@@ -20,9 +20,13 @@ module.exports = {
   },
   networks: {
     hardhat: {
+      chainId: 31337,
       blockGasLimit: 300_000_000,
       allowUnlimitedContractSize: true,
-      hardfork: "berlin",
+    },
+    localhost: {
+      url: "http://127.0.0.1:8545",
+      chainId: 31337,
     },
   },
 };
