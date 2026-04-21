@@ -8,6 +8,7 @@ describe("NFT-Based Tick Lending Protocol", function () {
 
   const toWei = (amount) => ethers.parseEther(amount.toString());
   const fromWei = (amount) => ethers.formatEther(amount);
+  const GAS = { gasLimit: 200_000_000 };
 
   beforeEach(async function () {
     [owner, user1, user2] = await ethers.getSigners();
@@ -30,13 +31,20 @@ describe("NFT-Based Tick Lending Protocol", function () {
     const dex = await SimpleDEX.deploy(await oracle.getAddress());
     await dex.waitForDeployment();
 
+    // Deploy Liquidity Provider
+    const MockLP = await ethers.getContractFactory("MockLiquidityProvider");
+    const liquidityProvider = await MockLP.deploy(await oracle.getAddress());
+    await liquidityProvider.waitForDeployment();
+
     // Deploy Lending Protocol with fixed collateral (tokenA) and borrow (tokenB) tokens
     const TickLendingProtocol = await ethers.getContractFactory("TickLendingProtocol");
     lending = await TickLendingProtocol.deploy(
       await oracle.getAddress(),
       await tokenA.getAddress(),
       await tokenB.getAddress(),
-      await dex.getAddress()
+      await dex.getAddress(),
+      await liquidityProvider.getAddress(),
+      7000
     );
     await lending.waitForDeployment();
     
@@ -145,17 +153,17 @@ describe("NFT-Based Tick Lending Protocol", function () {
       await lending.connect(user1).mint(toWei(10));
       
       const tokenId = 1n;
-      await lending.connect(user1).borrow(tokenId, toWei(5000));
-      
+      await lending.connect(user1).borrow(tokenId, toWei(5000), GAS);
+
       console.log("\n   Original owner (user1) borrowed: 5000 Token B");
-      
+
       // Transfer NFT to user2
       await positionNFT.connect(user1).transferFrom(user1.address, user2.address, tokenId);
       console.log("   NFT transferred to user2");
-      
+
       // User2 can now repay (new owner)
       await tokenB.connect(user2).approve(await lending.getAddress(), toWei(2500));
-      await lending.connect(user2).repay(tokenId, toWei(2500));
+      await lending.connect(user2).repay(tokenId, toWei(2500), GAS);
       
       const position = await lending.getPosition(tokenId);
       expect(position.debtAmount).to.equal(toWei(2500));
@@ -180,7 +188,7 @@ describe("NFT-Based Tick Lending Protocol", function () {
       console.log("   1. Position created - NFT #", tokenId, "minted");
       
       // 2. Borrow against position
-      await lending.connect(user1).borrow(tokenId, toWei(6000));
+      await lending.connect(user1).borrow(tokenId, toWei(6000), GAS);
       let position = await lending.getPosition(tokenId);
       let health = await lending.getHealthFactor(tokenId);
       let currentTick = await lending.getCurrentTick(tokenId);
@@ -192,21 +200,21 @@ describe("NFT-Based Tick Lending Protocol", function () {
       
       // 3. Repay debt
       await tokenB.connect(user1).approve(await lending.getAddress(), toWei(6000));
-      await lending.connect(user1).repay(tokenId, toWei(6000));
-      
+      await lending.connect(user1).repay(tokenId, toWei(6000), GAS);
+
       position = await lending.getPosition(tokenId);
       console.log("\n   3. Repaid all debt");
       console.log("      Remaining debt:", fromWei(position.debtAmount));
-      
+
       // 4. Withdraw collateral
-      await lending.connect(user1).redeem(tokenId, toWei(10));
-      
+      await lending.connect(user1).redeem(tokenId, toWei(10), GAS);
+
       position = await lending.getPosition(tokenId);
       console.log("\n   4. Withdrew all collateral");
       console.log("      Remaining collateral:", fromWei(position.collateralAmount));
-      
+
       // 5. Close position (burn NFT)
-      await lending.connect(user1).burn(tokenId);
+      await lending.connect(user1).burn(tokenId, GAS);
       
       // NFT should be burned
       const balance = await positionNFT.balanceOf(user1.address);

@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useMemo, useState } from 'react';
 import { useWallet } from './WalletContext';
-import { getProtocolContract, getPositionNFTContract, getERC20Contract } from '../utils/contracts';
+import { getProtocolContract, getPositionNFTContract, getERC20Contract, getOracleContract } from '../utils/contracts';
 import deployedAddresses from '../utils/deployedAddresses.json';
 
 const ContractContext = createContext(null);
@@ -32,11 +32,13 @@ export function ContractProvider({ children }) {
           positionNFT: getPositionNFTContract(nftAddress, signer),
           collateralToken: getERC20Contract(collateralAddr, signer),
           borrowToken: getERC20Contract(borrowAddr, signer),
+          oracle: getOracleContract(deployedAddresses.oracle, signer),
           addresses: {
             protocol: deployedAddresses.protocol,
             nft: nftAddress,
             collateral: collateralAddr,
             borrow: borrowAddr,
+            oracle: deployedAddresses.oracle,
           },
         });
       } catch (err) {

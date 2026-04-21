@@ -1,11 +1,9 @@
 import { useContracts } from '../context/ContractContext';
-import { useProtocolState } from '../hooks/useProtocolState';
 import { fmtEther, shortAddr } from '../utils/format';
 import styles from './ProtocolInfo.module.css';
 
-export default function ProtocolInfo() {
+export default function ProtocolInfo({ state }) {
   const { contracts } = useContracts();
-  const { state } = useProtocolState();
 
   if (!contracts || !state) return null;
 

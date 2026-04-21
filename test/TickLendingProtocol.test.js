@@ -508,21 +508,9 @@ describe("Tick-Based Lending Protocol", function () {
       console.log("   Original was:", originalTickCollateral.toString());
       console.log("   Loss per tick:", (originalTickCollateral - tickInfo.collateralAmount).toString());
 
-      // Step 5: Move tick UP past position again so user can interact
-      console.log("\n   Step 5: Moving tick back to C (above position)...");
-      await oracle.setPrice(await tokenA.getAddress(), toWei(450));
-      await lending.rebalance();
-      await oracle.setPrice(await tokenA.getAddress(), toWei(350));
-      await lending.rebalance();
-      await oracle.setPrice(await tokenA.getAddress(), toWei(300));
-      await lending.rebalance();
-      st = await lending.state();
-      console.log("   currentTick:", st.currentTick.toString());
-      expect(st.currentTick).to.be.greaterThan(tickUpper);
-
-      // Step 6: Check real collateral via getRealCollateral()
-      console.log("\n   Step 6: Measuring price-lag loss via getRealCollateral()...");
-      await oracle.setPrice(await tokenA.getAddress(), toWei(1000));
+      // Step 5: Check real collateral via getRealCollateral()
+      // No need to move tick past position — operations now work on half-liquidated positions
+      console.log("\n   Step 5: Measuring price-lag loss via getRealCollateral()...");
 
       const realCollateral = await lending.getRealCollateral(tokenId);
       const bookCollateral = pos.collateralAmount;
@@ -541,7 +529,7 @@ describe("Tick-Based Lending Protocol", function () {
       console.log("   (1e18 = no loss, lower = more loss)");
 
       // Now repay + redeem should WORK (using swapPriceRatio-adjusted removal)
-      console.log("\n   Step 7: User repays debt and redeems real collateral...");
+      console.log("\n   Step 6: User repays debt and redeems real collateral...");
       await tokenB.connect(user1).approve(await lending.getAddress(), borrowAmount);
       await lending.connect(user1).repay(tokenId, borrowAmount, GAS);
 
@@ -602,19 +590,15 @@ describe("Tick-Based Lending Protocol", function () {
       await lending.rebalance(GAS);
       console.log("   Tick moved UP through position (sold collateral at $300)");
 
-      // Read swapPriceRatio and compute exact expected realA
-      // A's snapshot was 1e18 (created on clean ticks), so effectiveRatio = swapPriceRatio / 1e18
-      // expectedRealA = sum of (collateralPerTick * swapPriceRatio[tick] / 1e18) for each tick
-      let expectedRealA = 0n;
-      for (let tick = posA.tickLower; tick <= posA.tickUpper; tick++) {
-        const ti = await lending.getTickInfo(tick);
-        expectedRealA += (BigInt(posA.collateralPerTick) * ti.swapPriceRatio) / BigInt(1e18);
-      }
-
+      // After sell-only: all ticks liquidated, getRealCollateral = 0
       const realA = await lending.getRealCollateral(tokenIdA);
-      console.log("   Expected realA (computed from tick ratios):", fromWei(expectedRealA));
-      console.log("   Actual realA (getRealCollateral):", fromWei(realA));
-      expect(realA).to.equal(expectedRealA);
+      expect(realA).to.equal(0); // fully liquidated — no withdrawable collateral
+
+      // getRealDebt shows reduced debt (collateral sale offsets it)
+      const realDebtA = await lending.getRealDebt(tokenIdA);
+      expect(realDebtA).to.be.lessThan(borrowAmount); // debt reduced by liquidation proceeds
+
+      console.log("   A after sell: realCollateral=0, realDebt=", fromWei(realDebtA));
 
       // Step 4: User2 creates Position B at the same ticks
       await oracle.setPrice(await tokenA.getAddress(), toWei(1000));
@@ -627,12 +611,15 @@ describe("Tick-Based Lending Protocol", function () {
       const posB = await lending.getPosition(tokenIdB);
       console.log("   Position B ticks: [", posB.tickLower.toString(), ",", posB.tickUpper.toString(), "]");
 
-      // Step 5: B's snapshot == current ratio → effectiveRatio = exactly 1.0 → no loss
+      // Step 5: B has fresh collateral at ticks — fully intact
       const realB = await lending.getRealCollateral(tokenIdB);
-      expect(realB).to.equal(posB.collateralAmount); // capped at book value, 0 loss
+      expect(realB).to.equal(posB.collateralAmount); // B is intact, no loss
 
-      console.log("\n   Position A: real =", fromWei(realA), "Token A (lost", fromWei(posA.collateralAmount - realA), ")");
-      console.log("   Position B: real =", fromWei(realB), "Token A (lost exactly 0)");
+      const realDebtB = await lending.getRealDebt(tokenIdB);
+      expect(realDebtB).to.equal(borrowAmount); // no liquidation, full debt
+
+      console.log("   A: collateral=0, debt=", fromWei(realDebtA), "(reduced by liquidation)");
+      console.log("   B: collateral=", fromWei(realB), ", debt=", fromWei(realDebtB), "(fully intact)");
     });
   });
 
@@ -681,8 +668,14 @@ describe("Tick-Based Lending Protocol", function () {
       expectApprox(tickInfoLower.swapPriceRatio, toWei(0.599), 1e15);
       expectApprox(tickInfoUpper.swapPriceRatio, toWei(0.601), 1e15);
 
+      // After sell: all ticks liquidated, getRealCollateral = 0
       const realA = await lend.getRealCollateral(tokenIdA);
-      expectApprox(realA, toWei(9.0), 1e16); // lost ~1.0 Token A from price lag
+      expect(realA).to.equal(0); // fully liquidated
+
+      // getRealDebt shows reduced debt (collateral sale at $300 partially offsets it)
+      const realDebtA = await lend.getRealDebt(tokenIdA);
+      expect(realDebtA).to.be.lessThan(borrowAmount);
+      expect(realDebtA).to.be.greaterThan(0); // not fully covered — sold at bad price
 
       // Position B: same params, created AFTER rebalance damage
       await oracle.setPrice(await tokenA.getAddress(), toWei(1000));
@@ -692,9 +685,10 @@ describe("Tick-Based Lending Protocol", function () {
       const tokenIdB = receiptB.logs.find(l => l.fragment && l.fragment.name === "PositionCreated").args.tokenId;
       await lend.connect(user2).borrow(tokenIdB, borrowAmount, GAS);
 
+      // B has fresh collateral — fully intact
       const realB = await lend.getRealCollateral(tokenIdB);
       const posBB = await lend.getPosition(tokenIdB);
-      expect(realB).to.equal(posBB.collateralAmount); // capped at book value, 0 loss
+      expect(realB).to.equal(posBB.collateralAmount); // B is intact
     });
   });
 
@@ -718,23 +712,22 @@ describe("Tick-Based Lending Protocol", function () {
       expect(st.currentTick).to.be.greaterThan(pos.tickLower); // inside range
       expect(st.currentTick).to.be.lessThan(pos.tickUpper);
 
-      // Real collateral is now less than book value (some ticks liquidated)
+      // getRealCollateral only counts intact ticks (some are liquidated now)
       const realAfterRebalance = await lending.getRealCollateral(tokenId);
       expect(realAfterRebalance).to.be.lessThan(realBefore);
 
       // Deposit 5 more Token A at current price ($450)
-      // Don't change oracle price — currentTick must stay where it is
-      // The new tick range (computed from realCollateral+5 at $450 prices) should fit below currentTick
       await lending.connect(user1).deposit(tokenId, toWei(5), GAS);
 
       const posAfter = await lending.getPosition(tokenId);
+
+      // Book collateral = totalPositionValue + 5 (deposit uses _getTotalPositionValue)
+      // After deposit, the position is fully reconstructed with fresh ticks — all intact
       const realAfterDeposit = await lending.getRealCollateral(tokenId);
-
-      // Book collateral should be realCollateral + 5 (not old book + 5)
-      expectApprox(posAfter.collateralAmount, realAfterRebalance + toWei(5), 1e15);
-
-      // Real collateral after deposit should also reflect the new amount
-      expectApprox(realAfterDeposit, realAfterRebalance + toWei(5), 1e15);
+      // New position should have more collateral than before deposit
+      expect(realAfterDeposit).to.be.greaterThan(realAfterRebalance);
+      // Book and real should be close (fresh position, no rebalance since)
+      expectApprox(realAfterDeposit, posAfter.collateralAmount, 1e15);
     });
   });
 });

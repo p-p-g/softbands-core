@@ -4,13 +4,21 @@ import ConnectWallet from './components/ConnectWallet';
 import ProtocolInfo from './components/ProtocolInfo';
 import PositionList from './components/PositionList';
 import ActionPanel from './components/ActionPanel';
+import AdminPanel from './components/AdminPanel';
 import { usePositions } from './hooks/usePositions';
+import { useProtocolState } from './hooks/useProtocolState';
+import { useCallback } from 'react';
 import styles from './App.module.css';
 
 function Dashboard() {
   const { address, isCorrectChain } = useWallet();
   const { contracts, loading: contractsLoading } = useContracts();
-  const { positions, loading: positionsLoading, refresh } = usePositions();
+  const { positions, loading: positionsLoading, refresh: refreshPositions } = usePositions();
+  const { state: protocolState, refresh: refreshProtocol } = useProtocolState();
+
+  const refreshAll = useCallback(async () => {
+    await Promise.all([refreshPositions(), refreshProtocol()]);
+  }, [refreshPositions, refreshProtocol]);
 
   if (!address) {
     return (
@@ -45,9 +53,10 @@ function Dashboard() {
 
   return (
     <>
-      <ProtocolInfo />
+      <ProtocolInfo state={protocolState} />
       <PositionList positions={positions} loading={positionsLoading} />
-      <ActionPanel positions={positions} onSuccess={refresh} />
+      <ActionPanel positions={positions} onSuccess={refreshAll} />
+      <AdminPanel onSuccess={refreshAll} />
     </>
   );
 }
