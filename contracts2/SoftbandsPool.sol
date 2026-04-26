@@ -23,10 +23,6 @@ interface IOracle {
     function getPrice(address token) external view returns (uint256);
 }
 
-interface IDEX {
-    function swap(address tokenIn, address tokenOut, uint256 amountIn) external returns (uint256 amountOut);
-}
-
 /// @title Softbands Pool — tick-based lending with soft liquidations
 /// @notice Adapted from Uniswap V3 Pool. Core change: fee accumulator → loss accumulator.
 contract SoftbandsPool {
@@ -73,8 +69,15 @@ contract SoftbandsPool {
     uint128 public immutable maxLiquidityPerTick;
 
     IOracle public oracle;
-    IDEX public dex;
     IAavePool public aavePool;
+
+    // ══════════════════════════════════════════
+    // Auction params (1e18 scale where applicable)
+    // ══════════════════════════════════════════
+
+    uint256 public gapThreshold; // ~5e15 (0.5%)
+    uint256 public convexityK;   // quadratic coefficient
+    uint256 public discountMax;  // cap (e.g. 5e16 = 5%)
 
     // ══════════════════════════════════════════
     // Events
@@ -82,8 +85,8 @@ contract SoftbandsPool {
 
     event PositionOpened(uint256 indexed tokenId, address indexed owner, int24 tickLower, int24 tickUpper, uint128 liquidity);
     event PositionClosed(uint256 indexed tokenId, address indexed owner, uint128 lossRealized);
-    event Rebalanced(int24 oldTick, int24 newTick, uint256 lossAccrued);
-    event DebugStep(int24 currentTick, int24 nextTick, uint128 liq, uint256 idealCol, uint256 idealDebt, uint256 actualDebt);
+    event Filled(address indexed solver, int24 oldTick, int24 newTick, uint256 collateralOut, uint256 debtIn, uint256 lossAccrued);
+    event FilledUp(address indexed solver, int24 oldTick, int24 newTick, uint256 debtOut, uint256 collateralIn, uint256 lossAccrued);
 
     // ══════════════════════════════════════════
     // Modifiers
@@ -105,15 +108,19 @@ contract SoftbandsPool {
         address _debtToken,
         int24 _tickSpacing,
         address _oracle,
-        address _dex,
-        address _aavePool
+        address _aavePool,
+        uint256 _gapThreshold,
+        uint256 _convexityK,
+        uint256 _discountMax
     ) {
         collateralToken = _collateralToken;
         debtToken = _debtToken;
         tickSpacing = _tickSpacing;
         oracle = IOracle(_oracle);
-        dex = IDEX(_dex);
         aavePool = IAavePool(_aavePool);
+        gapThreshold = _gapThreshold;
+        convexityK = _convexityK;
+        discountMax = _discountMax;
         maxLiquidityPerTick = Tick.tickSpacingToMaxLiquidityPerTick(_tickSpacing);
         positionNFT = new PositionNFT(address(this));
     }
@@ -239,95 +246,172 @@ contract SoftbandsPool {
     }
 
     // ══════════════════════════════════════════
-    // Rebalance
+    // Auction (soft liquidation via solvers)
     // ══════════════════════════════════════════
 
-    function rebalance() external lock {
+    /// @notice Solver buys collateral at a discount when oracle price drops (cursor moves down)
+    function fill(uint256 maxCollateralOut, uint160 maxSqrtPriceX96)
+        external lock returns (uint256 collateralOut, uint256 debtIn)
+    {
+        return _fill(true, maxCollateralOut, maxSqrtPriceX96);
+    }
+
+    /// @notice Solver sells collateral to pool when oracle price rises (cursor moves up)
+    function fillUp(uint256 maxDebtOut, uint160 minSqrtPriceX96)
+        external lock returns (uint256 debtOut, uint256 collateralIn)
+    {
+        return _fill(false, maxDebtOut, minSqrtPriceX96);
+    }
+
+    /// @dev Unified auction loop. `down=true`: cursor moves down, solver buys collateral.
+    ///   `down=false`: cursor moves up, solver buys debt.
+    ///   Returns (amountOut, amountIn) where:
+    ///     down=true:  amountOut = collateral sold, amountIn = debt received
+    ///     down=false: amountOut = debt sold,       amountIn = collateral received
+    function _fill(bool down, uint256 maxAmount, uint160 solverLimit)
+        internal returns (uint256 amountOut, uint256 amountIn)
+    {
         Slot0 memory _slot0 = slot0;
+        uint160 oracleSqrt = _priceToSqrtPriceX96(
+            oracle.getPrice(collateralToken), oracle.getPrice(debtToken)
+        );
 
-        uint256 colPrice = oracle.getPrice(collateralToken);
-        uint256 debtPrice = oracle.getPrice(debtToken);
-        uint160 targetSqrtPriceX96 = _priceToSqrtPriceX96(colPrice, debtPrice);
-        int24 targetTick = TickMath.getTickAtSqrtRatio(targetSqrtPriceX96);
+        uint256 gap = down
+            ? _computeGap(oracleSqrt, _slot0.sqrtPriceX96)
+            : _computeGap(_slot0.sqrtPriceX96, oracleSqrt);
+        require(gap > gapThreshold, 'GapTooSmall');
 
-        if (targetTick == _slot0.tick) return;
+        uint160 limit = down
+            ? (oracleSqrt > solverLimit ? oracleSqrt : solverLimit)
+            : (oracleSqrt < solverLimit ? oracleSqrt : solverLimit);
+        require(down ? limit <  _slot0.sqrtPriceX96 : limit > _slot0.sqrtPriceX96, 'NoGap');
 
-        bool movingDown = targetTick < _slot0.tick;
+        uint256 fillFactor = 1e18 - _computeDiscount(gap);
+
         int24 currentTick = _slot0.tick;
+        uint160 currentSqrt = _slot0.sqrtPriceX96;
         uint128 currentLiquidity = liquidity;
-        uint256 totalLoss = 0;
+        uint256 totalLoss;
 
-        while (movingDown ? currentTick > targetTick : currentTick < targetTick) {
+        while (
+            (down ? currentSqrt > limit : currentSqrt < limit) && amountOut < maxAmount
+        ) {
             (int24 nextTick, bool initialized) = tickBitmap.nextInitializedTickWithinOneWord(
-                currentTick, tickSpacing, movingDown
+                currentTick, tickSpacing, down
             );
-
-            // clamp to target
-            if (movingDown) {
-                if (nextTick < targetTick) nextTick = targetTick;
-            } else {
-                if (nextTick > targetTick) nextTick = targetTick;
-            }
+            uint160 nextSqrt = TickMath.getSqrtRatioAtTick(nextTick);
+            nextSqrt = down
+                ? (nextSqrt < limit ? limit : nextSqrt)
+                : (nextSqrt > limit ? limit : nextSqrt);
 
             if (currentLiquidity > 0) {
-                uint160 sqrtPriceCurrentX96 = TickMath.getSqrtRatioAtTick(currentTick);
-                uint160 sqrtPriceNextX96 = TickMath.getSqrtRatioAtTick(nextTick);
+                (uint256 stepOut, uint256 stepIdealIn, uint160 newNextSqrt, bool isPartial) =
+                    _computeStep(currentSqrt, nextSqrt, currentLiquidity, down, maxAmount - amountOut);
 
-                // collateral = token0 (amount0), debt = token1 (amount1)
-                uint256 idealCollateral = SqrtPriceMath.getAmount0Delta(
-                    sqrtPriceCurrentX96, sqrtPriceNextX96, currentLiquidity, false
-                );
-                // idealDebt from the curve: what we should receive for selling idealCollateral
-                // at the tick's theoretical price
-                uint256 idealDebt = SqrtPriceMath.getAmount1Delta(
-                    sqrtPriceCurrentX96, sqrtPriceNextX96, currentLiquidity, false
-                );
+                uint256 stepActualIn = FullMath.mulDiv(stepIdealIn, fillFactor, 1e18);
 
-                if (movingDown && idealCollateral > 0) {
-                    // SELL: withdraw collateral from Aave, sell via DEX, repay debt
-                    aavePool.withdraw(collateralToken, idealCollateral, address(this));
-                    IERC20(collateralToken).approve(address(dex), idealCollateral);
-                    uint256 actualDebt = dex.swap(collateralToken, debtToken, idealCollateral);
-                    IERC20(debtToken).approve(address(aavePool), actualDebt);
-                    aavePool.repay(debtToken, actualDebt, 2, address(this));
+                if (down) _settleDown(stepOut, stepActualIn);
+                else      _settleUp(stepActualIn, stepOut);
 
-                    if (idealDebt > actualDebt) {
-                        uint256 loss = idealDebt - actualDebt;
-                        lossGrowthGlobalX128 += FullMath.mulDiv(loss, FixedPoint128.Q128, currentLiquidity);
-                        totalLoss += loss;
-                    }
-                } else if (!movingDown && idealDebt > 0) {
-                    // BUYBACK: borrow debt from Aave, buy collateral via DEX, supply collateral
-                    aavePool.borrow(debtToken, idealDebt, 2, 0, address(this));
-                    IERC20(debtToken).approve(address(dex), idealDebt);
-                    uint256 actualCollateral = dex.swap(debtToken, collateralToken, idealDebt);
-                    IERC20(collateralToken).approve(address(aavePool), actualCollateral);
-                    aavePool.supply(collateralToken, actualCollateral, address(this), 0);
+                amountOut += stepOut;
+                amountIn += stepActualIn;
 
-                    if (idealCollateral > actualCollateral) {
-                        uint256 loss = idealCollateral - actualCollateral;
-                        // convert collateral loss to debt terms for accumulator
-                        uint256 lossInDebt = FullMath.mulDiv(loss, idealDebt, idealCollateral);
-                        lossGrowthGlobalX128 += FullMath.mulDiv(lossInDebt, FixedPoint128.Q128, currentLiquidity);
-                        totalLoss += lossInDebt;
-                    }
+                if (stepIdealIn > stepActualIn) {
+                    // loss is in IN-token terms: debt for fill, collateral for fillUp
+                    // accumulator is in debt terms — convert when needed
+                    uint256 lossInDebt = down
+                        ? (stepIdealIn - stepActualIn)
+                        : FullMath.mulDiv(stepIdealIn - stepActualIn, stepOut, stepIdealIn);
+                    lossGrowthGlobalX128 += FullMath.mulDiv(lossInDebt, FixedPoint128.Q128, currentLiquidity);
+                    totalLoss += lossInDebt;
+                }
+
+                if (isPartial) {
+                    nextSqrt = newNextSqrt;
+                    initialized = false;
                 }
             }
 
-            if (initialized && nextTick != targetTick) {
+            uint160 boundarySqrt = TickMath.getSqrtRatioAtTick(nextTick);
+            if (initialized && nextSqrt == boundarySqrt) {
                 int128 liquidityNet = ticks.cross(nextTick, lossGrowthGlobalX128);
-                if (movingDown) liquidityNet = -liquidityNet;
-                currentLiquidity = LiquidityMath.addDelta(currentLiquidity, liquidityNet);
+                currentLiquidity = LiquidityMath.addDelta(
+                    currentLiquidity, down ? -liquidityNet : liquidityNet
+                );
             }
 
-            currentTick = movingDown ? nextTick - 1 : nextTick;
+            currentSqrt = nextSqrt;
+            currentTick = (nextSqrt == boundarySqrt)
+                ? (down ? nextTick - 1 : nextTick)
+                : TickMath.getTickAtSqrtRatio(nextSqrt);
         }
 
-        slot0.sqrtPriceX96 = targetSqrtPriceX96;
-        slot0.tick = targetTick;
+        slot0.sqrtPriceX96 = currentSqrt;
+        slot0.tick = currentTick;
         liquidity = currentLiquidity;
 
-        emit Rebalanced(_slot0.tick, targetTick, totalLoss);
+        if (down) emit Filled(msg.sender, _slot0.tick, currentTick, amountOut, amountIn, totalLoss);
+        else      emit FilledUp(msg.sender, _slot0.tick, currentTick, amountOut, amountIn, totalLoss);
+    }
+
+    /// @dev Compute step amounts. Returns (stepOut, stepIdealIn, newNextSqrt, isPartial).
+    ///   For down: out=collateral(amount0), in=debt(amount1)
+    ///   For up:   out=debt(amount1),       in=collateral(amount0)
+    function _computeStep(
+        uint160 currentSqrt, uint160 nextSqrt, uint128 liq, bool down, uint256 budget
+    ) internal pure returns (uint256 stepOut, uint256 stepIdealIn, uint160 newNextSqrt, bool isPartial) {
+        stepOut = down
+            ? SqrtPriceMath.getAmount0Delta(currentSqrt, nextSqrt, liq, false)
+            : SqrtPriceMath.getAmount1Delta(currentSqrt, nextSqrt, liq, false);
+        stepIdealIn = down
+            ? SqrtPriceMath.getAmount1Delta(currentSqrt, nextSqrt, liq, false)
+            : SqrtPriceMath.getAmount0Delta(currentSqrt, nextSqrt, liq, false);
+
+        if (stepOut > budget) {
+            stepIdealIn = FullMath.mulDiv(stepIdealIn, budget, stepOut);
+            stepOut = budget;
+            // isPartial-step direction: for down, we add collateral (zeroForOne=true);
+            // for up, we add debt (zeroForOne=false) — reuses existing V3 helper
+            newNextSqrt = SqrtPriceMath.getNextSqrtPriceFromInput(
+                currentSqrt, liq, stepOut, down
+            );
+            isPartial = true;
+        }
+    }
+
+    /// @dev fill (down): solver pays debt → pool repays Aave → pool withdraws collateral → solver
+    function _settleDown(uint256 colOut, uint256 debtIn) internal {
+        IERC20(debtToken).transferFrom(msg.sender, address(this), debtIn);
+        IERC20(debtToken).approve(address(aavePool), debtIn);
+        aavePool.repay(debtToken, debtIn, 2, address(this));
+        aavePool.withdraw(collateralToken, colOut, msg.sender);
+    }
+
+    /// @dev fillUp (up): solver pays collateral → pool supplies → pool borrows debt → solver
+    function _settleUp(uint256 colIn, uint256 debtOut) internal {
+        IERC20(collateralToken).transferFrom(msg.sender, address(this), colIn);
+        IERC20(collateralToken).approve(address(aavePool), colIn);
+        aavePool.supply(collateralToken, colIn, address(this), 0);
+        aavePool.borrow(debtToken, debtOut, 2, 0, msg.sender);
+    }
+
+    /// @dev gap = max(0, 1 - lower²/upper²) ≈ 1 - oraclePrice/cursorPrice in 1e18 scale
+    function _computeGap(uint160 lowerSqrtX96, uint160 upperSqrtX96) internal pure returns (uint256) {
+        if (lowerSqrtX96 >= upperSqrtX96) return 0;
+        // ratio = (lower/upper)² in 1e18 scale
+        uint256 ratio = FullMath.mulDiv(uint256(lowerSqrtX96), 1e18, uint256(upperSqrtX96));
+        ratio = FullMath.mulDiv(ratio, ratio, 1e18);
+        return ratio < 1e18 ? 1e18 - ratio : 0;
+    }
+
+    /// @dev discount(g) = min(discountMax, g + k * max(0, g - threshold)²)
+    function _computeDiscount(uint256 gap) internal view returns (uint256) {
+        uint256 d = gap;
+        if (gap > gapThreshold) {
+            uint256 excess = gap - gapThreshold;
+            d += FullMath.mulDiv(convexityK, excess * excess, 1e18);
+        }
+        return d > discountMax ? discountMax : d;
     }
 
     // ══════════════════════════════════════════
@@ -372,7 +456,7 @@ contract SoftbandsPool {
             // cursor above position → 100% collateral (not yet liquidated)
             return SqrtPriceMath.getAmount0Delta(sqrtRatioAX96, sqrtRatioBX96, liq, true);
         } else if (tick >= tickLower) {
-            // cursor inside position → partial collateral remaining
+            // cursor inside position → isPartial collateral remaining
             return SqrtPriceMath.getAmount0Delta(sqrtRatioAX96, sqrtPriceX96, liq, true);
         } else {
             // cursor below position → 0% collateral (fully liquidated)
