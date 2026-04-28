@@ -75,7 +75,12 @@ describe("SoftbandsPool", function () {
 
   it("Solver fills when oracle price drops, position takes loss", async function () {
     const L = 1000000000000000000n;
+
+    // Lender model: opening a position should borrow debt tokens to the user
+    const userDebtBefore = await debt.balanceOf(user1.address);
     const { tokenId } = await openPos(user1, L);
+    const userDebtAfter = await debt.balanceOf(user1.address);
+    expect(userDebtAfter - userDebtBefore).to.be.gt(0); // user received debt tokens against their collateral
 
     expect(await pool.getPositionLoss(tokenId)).to.equal(0);
 
@@ -135,6 +140,9 @@ describe("SoftbandsPool", function () {
     await oracle.setPrice(await collateral.getAddress(), toWei(2000));
     await pool.connect(solver).fillUp(toWei(100), MAX_SQRT - 1n, { gasLimit: 30_000_000 });
 
+    // Approve debt repayment for close
+    await debt.connect(user1).approve(await pool.getAddress(), toWei(1000000));
+
     // Close
     await pool.connect(user1).closePosition(tokenId);
     const colAfter = await collateral.balanceOf(user1.address);
@@ -172,25 +180,58 @@ describe("SoftbandsPool", function () {
     expect(loss2Final).to.be.gt(0);
   });
 
+  it("closePosition reverts if user has not approved debt repayment", async function () {
+    const L = 1000000000000000000n;
+    const { tokenId } = await openPos(user1, L);
+
+    // user got debt tokens but never approves the pool to pull them back
+    await expect(
+      pool.connect(user1).closePosition(tokenId)
+    ).to.be.revertedWith("Allowance");
+  });
+
+  it("closePosition reverts if user spent the debt and has insufficient balance", async function () {
+    const L = 1000000000000000000n;
+    const { tokenId } = await openPos(user1, L);
+
+    // user transfers all debt away (e.g., spent it elsewhere)
+    const userDebt = await debt.balanceOf(user1.address);
+    await debt.connect(user1).transfer(solver.address, userDebt);
+
+    // approve, but balance is 0
+    await debt.connect(user1).approve(await pool.getAddress(), toWei(1000000));
+
+    await expect(
+      pool.connect(user1).closePosition(tokenId)
+    ).to.be.revertedWith("Insufficient");
+  });
+
   it("Loss matches predicted formula when discount is capped at discountMax", async function () {
     const L = toWei(1);
     const { tokenId, tickLower, tickUpper } = await openPos(user1, L);
 
     // Drop collateral price 5% → gap ≈ 0.05 → discount caps at discountMax (5%)
-    // Cursor traverses far past the position's range
-    await oracle.setPrice(await collateral.getAddress(), toWei(1900));
+    const oraclePrice = 1900;
+    await oracle.setPrice(await collateral.getAddress(), toWei(oraclePrice));
 
-    // Predict: idealDebt = L * (√P_high - √P_low)  (V3 closed form)
-    // loss = idealDebt * discountMax (since discount is at the cap)
+    // Option 1 pricing: solver pays oracle*fillFactor per collateral, not curve price.
+    //   idealDebt    = L * (√P_high - √P_low)        (V3 curve)
+    //   idealCol     = L * (1/√P_low - 1/√P_high)    (V3 curve)
+    //   actualDebt   = idealCol * oraclePrice * fillFactor
+    //   loss = idealDebt - actualDebt
     const sqrtLow = Math.sqrt(1.0001 ** tickLower);
     const sqrtHigh = Math.sqrt(1.0001 ** tickUpper);
-    const idealDebtFloat = Number(L) * (sqrtHigh - sqrtLow);
-    const expectedLoss = BigInt(Math.round(idealDebtFloat * 0.05));
+    const Lf = Number(L);
+    const idealDebtF = Lf * (sqrtHigh - sqrtLow);
+    const idealColF = Lf * (1 / sqrtLow - 1 / sqrtHigh);
+    const fillFactor = 0.95; // 1 - discountMax
+    const actualDebtF = idealColF * oraclePrice * fillFactor;
+    const expectedLoss = BigInt(Math.round(idealDebtF - actualDebtF));
 
     await pool.connect(solver).fill(toWei(100), MIN_SQRT + 1n, { gasLimit: 30_000_000 });
     const actualLoss = await pool.getPositionLoss(tokenId);
 
-    // 0.5% tolerance — only error source is JS Math.sqrt precision in (sqrtHigh - sqrtLow)
+    // 0.5% tolerance — only error source is JS Math.sqrt precision
     const tolerance = expectedLoss / 200n;
     expect(actualLoss).to.be.closeTo(expectedLoss, tolerance);
   });

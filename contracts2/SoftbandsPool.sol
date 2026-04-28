@@ -47,6 +47,7 @@ contract SoftbandsPool {
         uint128 liquidity;
         uint256 lossGrowthInsideLastX128;
         uint128 lossOwed;
+        uint128 debtAmount; // debt borrowed at open, owed by user at close
     }
 
     // ══════════════════════════════════════════
@@ -143,7 +144,7 @@ contract SoftbandsPool {
         int24 tickLower,
         int24 tickUpper,
         uint128 amount
-    ) external lock returns (uint256 tokenId, uint256 collateralRequired) {
+    ) external lock returns (uint256 tokenId, uint256 collateralRequired, uint256 debtBorrowed) {
         require(amount > 0, 'IL');
         require(tickLower < tickUpper, 'TLU');
         require(tickLower % tickSpacing == 0 && tickUpper % tickSpacing == 0, 'TS');
@@ -156,25 +157,37 @@ contract SoftbandsPool {
             tickLower, tickUpper, _slot0.tick, lossGrowthGlobalX128
         );
 
-        positions[tokenId] = PositionInfo({
-            tickLower: tickLower,
-            tickUpper: tickUpper,
-            liquidity: amount,
-            lossGrowthInsideLastX128: lossGrowthInsideX128,
-            lossOwed: 0
-        });
-
         _updateTicks(tickLower, tickUpper, int128(amount), _slot0);
 
         collateralRequired = _computeCollateralAmount(
             tickLower, tickUpper, amount, _slot0.sqrtPriceX96, _slot0.tick
         );
 
+        // Debt to borrow = V3 amount1 across full position range
+        // (= amount of debt that will be repaid as cursor traverses the position)
+        uint160 sqrtA = TickMath.getSqrtRatioAtTick(tickLower);
+        uint160 sqrtB = TickMath.getSqrtRatioAtTick(tickUpper);
+        debtBorrowed = SqrtPriceMath.getAmount1Delta(sqrtA, sqrtB, amount, false);
+
+        positions[tokenId] = PositionInfo({
+            tickLower: tickLower,
+            tickUpper: tickUpper,
+            liquidity: amount,
+            lossGrowthInsideLastX128: lossGrowthInsideX128,
+            lossOwed: 0,
+            debtAmount: SafeCast.toUint128(debtBorrowed)
+        });
+
         if (collateralRequired > 0) {
             require(IERC20(collateralToken).transferFrom(msg.sender, address(this), collateralRequired), 'TF');
-            // supply collateral to Aave (earns yield)
             IERC20(collateralToken).approve(address(aavePool), collateralRequired);
             aavePool.supply(collateralToken, collateralRequired, address(this), 0);
+        }
+
+        if (debtBorrowed > 0) {
+            // pool borrows from Aave on its own behalf, then forwards to user
+            aavePool.borrow(debtToken, debtBorrowed, 2, 0, address(this));
+            require(IERC20(debtToken).transfer(msg.sender, debtBorrowed), 'TF');
         }
 
         emit PositionOpened(tokenId, msg.sender, tickLower, tickUpper, amount);
@@ -202,6 +215,11 @@ contract SoftbandsPool {
 
         lossRealized = pos.lossOwed;
 
+        // user owes the portion of original debt that hasn't been auctioned away yet
+        uint256 debtToRepay = _computeRemainingDebt(
+            pos.tickLower, pos.tickUpper, amount, _slot0.sqrtPriceX96, _slot0.tick
+        );
+
         // remove liquidity from ticks
         _updateTicks(pos.tickLower, pos.tickUpper, -int128(amount), _slot0);
 
@@ -219,8 +237,14 @@ contract SoftbandsPool {
         delete positions[tokenId];
         positionNFT.burn(tokenId);
 
+        // user must repay remaining debt before getting collateral back
+        if (debtToRepay > 0) {
+            require(IERC20(debtToken).transferFrom(msg.sender, address(this), debtToRepay), 'TF');
+            IERC20(debtToken).approve(address(aavePool), debtToRepay);
+            aavePool.repay(debtToken, debtToRepay, 2, address(this));
+        }
+
         if (collateralReturned > 0) {
-            // withdraw collateral from Aave, send to user
             aavePool.withdraw(collateralToken, collateralReturned, msg.sender);
         }
 
@@ -272,9 +296,9 @@ contract SoftbandsPool {
         internal returns (uint256 amountOut, uint256 amountIn)
     {
         Slot0 memory _slot0 = slot0;
-        uint160 oracleSqrt = _priceToSqrtPriceX96(
-            oracle.getPrice(collateralToken), oracle.getPrice(debtToken)
-        );
+        uint256 colPrice = oracle.getPrice(collateralToken);
+        uint256 debtPrice = oracle.getPrice(debtToken);
+        uint160 oracleSqrt = _priceToSqrtPriceX96(colPrice, debtPrice);
 
         uint256 gap = down
             ? _computeGap(oracleSqrt, _slot0.sqrtPriceX96)
@@ -308,7 +332,11 @@ contract SoftbandsPool {
                 (uint256 stepOut, uint256 stepIdealIn, uint160 newNextSqrt, bool isPartial) =
                     _computeStep(currentSqrt, nextSqrt, currentLiquidity, down, maxAmount - amountOut);
 
-                uint256 stepActualIn = FullMath.mulDiv(stepIdealIn, fillFactor, 1e18);
+                //   down: stepOut(col) → debt at colPrice/debtPrice * fillFactor
+                //   up:   stepOut(debt) → col at debtPrice/colPrice * fillFactor
+                uint256 stepActualIn = down
+                    ? FullMath.mulDiv(FullMath.mulDiv(stepOut, colPrice, debtPrice), fillFactor, 1e18)
+                    : FullMath.mulDiv(FullMath.mulDiv(stepOut, debtPrice, colPrice), fillFactor, 1e18);
 
                 if (down) _settleDown(stepOut, stepActualIn);
                 else      _settleUp(stepActualIn, stepOut);
@@ -317,11 +345,13 @@ contract SoftbandsPool {
                 amountIn += stepActualIn;
 
                 if (stepIdealIn > stepActualIn) {
-                    // loss is in IN-token terms: debt for fill, collateral for fillUp
-                    // accumulator is in debt terms — convert when needed
+                    // loss = ideal (curve) - actual (oracle*discount), in IN-token terms
+                    //   down: both in debt, no conversion
+                    //   up:   both in collateral, convert to debt at oracle for accumulator
+                    uint256 diff = stepIdealIn - stepActualIn;
                     uint256 lossInDebt = down
-                        ? (stepIdealIn - stepActualIn)
-                        : FullMath.mulDiv(stepIdealIn - stepActualIn, stepOut, stepIdealIn);
+                        ? diff
+                        : FullMath.mulDiv(diff, colPrice, debtPrice);
                     lossGrowthGlobalX128 += FullMath.mulDiv(lossInDebt, FixedPoint128.Q128, currentLiquidity);
                     totalLoss += lossInDebt;
                 }
@@ -460,6 +490,26 @@ contract SoftbandsPool {
             return SqrtPriceMath.getAmount0Delta(sqrtRatioAX96, sqrtPriceX96, liq, true);
         } else {
             // cursor below position → 0% collateral (fully liquidated)
+            return 0;
+        }
+    }
+
+    /// @dev Debt remaining on Aave for this position (= what user must repay at close)
+    ///   cursor above position: full debt remaining (auction hasn't repaid anything)
+    ///   cursor inside: partial — auction repaid the upper portion already
+    ///   cursor below: 0 — auction fully repaid
+    function _computeRemainingDebt(
+        int24 tickLower, int24 tickUpper, uint128 liq,
+        uint160 sqrtPriceX96, int24 tick
+    ) internal pure returns (uint256) {
+        uint160 sqrtRatioAX96 = TickMath.getSqrtRatioAtTick(tickLower);
+        uint160 sqrtRatioBX96 = TickMath.getSqrtRatioAtTick(tickUpper);
+
+        if (tick >= tickUpper) {
+            return SqrtPriceMath.getAmount1Delta(sqrtRatioAX96, sqrtRatioBX96, liq, false);
+        } else if (tick >= tickLower) {
+            return SqrtPriceMath.getAmount1Delta(sqrtRatioAX96, sqrtPriceX96, liq, false);
+        } else {
             return 0;
         }
     }

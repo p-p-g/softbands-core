@@ -6,6 +6,10 @@ library SafeCast {
         require((z = uint160(y)) == y);
     }
 
+    function toUint128(uint256 y) internal pure returns (uint128 z) {
+        require((z = uint128(y)) == y);
+    }
+
     function toInt128(int256 y) internal pure returns (int128 z) {
         require((z = int128(y)) == y);
     }
