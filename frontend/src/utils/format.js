@@ -9,20 +9,55 @@ export function fmtEther(value) {
   return num.toLocaleString('en-US', { maximumFractionDigits: 4 });
 }
 
-export function fmtHealth(healthBp) {
-  if (healthBp == null) return '—';
-  const pct = Number(healthBp) / 100;
+export function fmtRay(value) {
+  if (value == null) return '1';
+  return formatUnits(value, 27);
+}
+
+export function fmtHealthX18(hf) {
+  if (hf == null) return '—';
+  // Cap display for "infinite" health (no debt)
+  const max = (1n << 250n);
+  if (BigInt(hf) >= max) return '∞';
+  const pct = Number(hf) / 1e18 * 100;
   return pct.toFixed(2) + '%';
 }
 
-export function healthColor(healthBp) {
-  const v = Number(healthBp);
-  if (v >= 10000) return '#4caf50';
-  if (v >= 7000) return '#ff9800';
+export function healthColorX18(hf) {
+  if (hf == null) return '#888';
+  const max = (1n << 250n);
+  if (BigInt(hf) >= max) return '#4caf50';
+  const v = Number(hf) / 1e18;
+  if (v >= 1.5) return '#4caf50';
+  if (v >= 1.05) return '#ff9800';
   return '#f44336';
 }
 
 export function shortAddr(addr) {
   if (!addr) return '';
   return addr.slice(0, 6) + '...' + addr.slice(-4);
+}
+
+// sqrtPriceX96 -> human price (token1 per token0)
+// price = (sqrtPriceX96 / 2^96)^2
+export function sqrtPriceToPrice(sqrtPriceX96) {
+  if (!sqrtPriceX96) return 0;
+  const sqrtP = Number(sqrtPriceX96) / Number(2n ** 96n);
+  return sqrtP * sqrtP;
+}
+
+export function fmtPriceFromSqrt(sqrtPriceX96) {
+  const p = sqrtPriceToPrice(sqrtPriceX96);
+  if (p === 0) return '0';
+  return p.toLocaleString('en-US', { maximumFractionDigits: 4 });
+}
+
+// tick -> price (1.0001^tick)
+export function tickToPrice(tick) {
+  return Math.pow(1.0001, Number(tick));
+}
+
+export function fmtTickPrice(tick) {
+  const p = tickToPrice(tick);
+  return p.toLocaleString('en-US', { maximumFractionDigits: 2 });
 }

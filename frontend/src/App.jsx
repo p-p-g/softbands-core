@@ -56,7 +56,7 @@ function Dashboard() {
       <ProtocolInfo state={protocolState} />
       <PositionList positions={positions} loading={positionsLoading} />
       <ActionPanel positions={positions} onSuccess={refreshAll} />
-      <AdminPanel onSuccess={refreshAll} />
+      <AdminPanel positions={positions} onSuccess={refreshAll} />
     </>
   );
 }
@@ -68,7 +68,7 @@ export default function App() {
         <div className={styles.app}>
           <header className={styles.header}>
             <h1 className={styles.logo}>SoftBands</h1>
-            <span className={styles.subtitle}>Tick Lending Protocol</span>
+            <span className={styles.subtitle}>Pool</span>
             <div className={styles.spacer} />
             <ConnectWallet />
           </header>

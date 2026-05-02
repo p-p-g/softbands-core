@@ -2,23 +2,27 @@ import { useCallback, useEffect, useState } from 'react';
 import { useWallet } from '../context/WalletContext';
 import { useContracts } from '../context/ContractContext';
 
-async function loadPositionData(protocol, tokenId) {
-  const [pos, health, realCollateral, available] = await Promise.all([
-    protocol.getPosition(tokenId),
-    protocol.getHealthFactor(tokenId),
-    protocol.getRealCollateral(tokenId),
-    protocol.getAvailableToBorrow(tokenId),
+async function loadPositionData(pool, tokenId) {
+  const [pos, state, hf, loss] = await Promise.all([
+    pool.getPosition(tokenId),
+    pool.getPositionState(tokenId),
+    pool.getHealthFactor(tokenId),
+    pool.getPositionLoss(tokenId),
   ]);
   return {
     tokenId,
-    collateralAmount: pos.collateralAmount,
-    debtAmount: pos.debtAmount,
     tickLower: Number(pos.tickLower),
     tickUpper: Number(pos.tickUpper),
-    collateralPerTick: pos.collateralPerTick,
-    healthFactor: health,
-    realCollateral,
-    availableToBorrow: available,
+    liquidity: pos.liquidity,
+    debtAmount: pos.debtAmount,
+    lossOwed: pos.lossOwed,
+    collateral: state.collateral,
+    debt: state.debt,
+    accumulatedLoss: state.accumulatedLoss,
+    collateralInterest: state.collateralInterest,
+    debtInterest: state.debtInterest,
+    healthFactor: hf,
+    totalLoss: loss,
   };
 }
 
@@ -38,7 +42,6 @@ export function usePositions() {
       const nextId = Number(await contracts.positionNFT.nextTokenId());
       const ids = Array.from({ length: nextId - 1 }, (_, i) => i + 1);
 
-      // Parallel ownerOf scan
       const owners = await Promise.all(
         ids.map((id) => contracts.positionNFT.ownerOf(id).catch(() => null))
       );
@@ -46,11 +49,11 @@ export function usePositions() {
         (id, idx) => owners[idx] && owners[idx].toLowerCase() === address.toLowerCase()
       );
 
-      // Parallel position data fetch
       const owned = await Promise.all(
-        ownedIds.map((id) => loadPositionData(contracts.protocol, id))
+        ownedIds.map((id) => loadPositionData(contracts.pool, id))
       );
-      setPositions(owned);
+      // Filter out closed positions (liquidity == 0)
+      setPositions(owned.filter((p) => p.liquidity > 0n));
     } catch (err) {
       console.error('Error loading positions:', err);
     }

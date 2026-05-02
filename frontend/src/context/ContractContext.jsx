@@ -1,6 +1,12 @@
 import { createContext, useContext, useEffect, useMemo, useState } from 'react';
 import { useWallet } from './WalletContext';
-import { getProtocolContract, getPositionNFTContract, getERC20Contract, getOracleContract } from '../utils/contracts';
+import {
+  getPoolContract,
+  getPositionNFTContract,
+  getERC20Contract,
+  getOracleContract,
+  getAaveContract,
+} from '../utils/contracts';
 import deployedAddresses from '../utils/deployedAddresses.json';
 
 const ContractContext = createContext(null);
@@ -19,27 +25,21 @@ export function ContractProvider({ children }) {
 
     async function init() {
       try {
-        const protocol = getProtocolContract(deployedAddresses.protocol, signer);
+        const pool = getPoolContract(deployedAddresses.pool, signer);
 
-        const [nftAddress, collateralAddr, borrowAddr] = await Promise.all([
-          protocol.positionNFT(),
-          protocol.COLLATERAL_TOKEN(),
-          protocol.BORROW_TOKEN(),
+        const [tickSpacing] = await Promise.all([
+          pool.tickSpacing(),
         ]);
 
         setContracts({
-          protocol,
-          positionNFT: getPositionNFTContract(nftAddress, signer),
-          collateralToken: getERC20Contract(collateralAddr, signer),
-          borrowToken: getERC20Contract(borrowAddr, signer),
+          pool,
+          positionNFT: getPositionNFTContract(deployedAddresses.positionNFT, signer),
+          collateral: getERC20Contract(deployedAddresses.collateral, signer),
+          debt: getERC20Contract(deployedAddresses.debt, signer),
           oracle: getOracleContract(deployedAddresses.oracle, signer),
-          addresses: {
-            protocol: deployedAddresses.protocol,
-            nft: nftAddress,
-            collateral: collateralAddr,
-            borrow: borrowAddr,
-            oracle: deployedAddresses.oracle,
-          },
+          aave: getAaveContract(deployedAddresses.aave, signer),
+          addresses: deployedAddresses,
+          tickSpacing: Number(tickSpacing),
         });
       } catch (err) {
         console.error('Contract init error:', err);

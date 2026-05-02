@@ -10,8 +10,13 @@ interface IERC20Mock {
     function mint(address to, uint256 amount) external;
 }
 
-/// @notice Mock Aave Pool — just holds tokens, no interest
+/// @notice Mock Aave Pool — holds tokens. Indices default to RAY (no interest); admin can advance them.
 contract MockAavePool is IAavePool {
+    uint256 public constant RAY = 1e27;
+
+    mapping(address => uint256) public liquidityIndexStored;
+    mapping(address => uint256) public variableBorrowIndexStored;
+
     function supply(address asset, uint256 amount, address, uint16) external override {
         IERC20Mock(asset).transferFrom(msg.sender, address(this), amount);
     }
@@ -32,5 +37,21 @@ contract MockAavePool is IAavePool {
     function withdraw(address asset, uint256 amount, address to) external override returns (uint256) {
         IERC20Mock(asset).transfer(to, amount);
         return amount;
+    }
+
+    function getReserveNormalizedIncome(address asset) external view override returns (uint256) {
+        uint256 idx = liquidityIndexStored[asset];
+        return idx == 0 ? RAY : idx;
+    }
+
+    function getReserveNormalizedVariableDebt(address asset) external view override returns (uint256) {
+        uint256 idx = variableBorrowIndexStored[asset];
+        return idx == 0 ? RAY : idx;
+    }
+
+    /// @notice Test-only setter to simulate interest growth.
+    function setIndex(address asset, bool isBorrow, uint256 newIndex) external {
+        if (isBorrow) variableBorrowIndexStored[asset] = newIndex;
+        else          liquidityIndexStored[asset] = newIndex;
     }
 }

@@ -26,7 +26,7 @@ sleep 6
 
 # Deploy contracts
 echo "Deploying contracts..."
-npx hardhat run scripts/deploy.js --network localhost
+npx hardhat run scripts/deploy2.js --network localhost
 if [ $? -ne 0 ]; then
   echo "Deploy failed!"
   kill $NODE_PID 2>/dev/null

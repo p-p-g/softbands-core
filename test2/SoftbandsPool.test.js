@@ -12,17 +12,20 @@ describe("SoftbandsPool", function () {
   const GAP_THRESHOLD = toWei(0.005); // 0.5%
   const CONVEXITY_K = toWei(10);       // quadratic multiplier
   const DISCOUNT_MAX = toWei(0.05);    // 5% cap
+  const LIQ_THRESHOLD = toWei(1.05);   // hard-liquidation health-factor threshold
 
   // Solver buys aggressively: max collateral, lowest possible sqrt price (MIN_SQRT_RATIO + 1)
   const MIN_SQRT = 4295128739n;
   const MAX_SQRT = 1461446703485210103287273052203988822378723970342n;
 
+  const RAY = 10n ** 27n;
+
   beforeEach(async function () {
     [, user1, user2, solver] = await ethers.getSigners();
 
     const MockERC20 = await ethers.getContractFactory("contracts2/mocks/MockERC20.sol:MockERC20");
-    collateral = await MockERC20.deploy("Collateral", "COL");
-    debt = await MockERC20.deploy("Debt", "DEBT");
+    collateral = await MockERC20.deploy("Collateral", "COL", 18);
+    debt = await MockERC20.deploy("Debt", "DEBT", 18);
 
     const MockOracle = await ethers.getContractFactory("MockOracle");
     oracle = await MockOracle.deploy();
@@ -41,7 +44,8 @@ describe("SoftbandsPool", function () {
       await aave.getAddress(),
       GAP_THRESHOLD,
       CONVEXITY_K,
-      DISCOUNT_MAX
+      DISCOUNT_MAX,
+      LIQ_THRESHOLD
     );
 
     await oracle.setPrice(await collateral.getAddress(), toWei(2000));
@@ -63,6 +67,7 @@ describe("SoftbandsPool", function () {
     await collateral.mint(solver.address, toWei(1000));
     await collateral.connect(solver).approve(await pool.getAddress(), toWei(1000));
   });
+
 
   async function openPos(user, L) {
     const currentTick = Number((await pool.slot0()).tick);
@@ -127,7 +132,7 @@ describe("SoftbandsPool", function () {
 
   it("Round-trip: fill down, fillUp, close position", async function () {
     const L = 1000000000000000000n;
-    const { tokenId } = await openPos(user1, L);
+    const { tokenId, tickLower, tickUpper } = await openPos(user1, L);
     const colBefore = await collateral.balanceOf(user1.address);
 
     // Drop → fill down
@@ -136,9 +141,26 @@ describe("SoftbandsPool", function () {
 
     expect(await pool.getPositionLoss(tokenId)).to.be.gt(0);
 
-    // Recover → fillUp
+    // Recover → fillUp. Verify solver pays collateral and receives debt.
+    // Cursor traverses full position [tickLower, tickUpper] back upward.
+    //   debtOut  = L * (√P_high - √P_low)             (V3 amount1)
+    //   colIn    = debtOut * debtPrice/colPrice * fillFactor   (Option 1 oracle pricing)
+    //   At oracle 2000, gap=5% → discount caps at discountMax (5%) → fillFactor = 0.95
+    const sqrtLow = Math.sqrt(1.0001 ** tickLower);
+    const sqrtHigh = Math.sqrt(1.0001 ** tickUpper);
+    const expectedDebtReceived = BigInt(Math.round(Number(L) * (sqrtHigh - sqrtLow)));
+    const expectedColPaid = BigInt(Math.round(Number(expectedDebtReceived) * 0.95 / 2000));
+
     await oracle.setPrice(await collateral.getAddress(), toWei(2000));
+    const solverColBefore = await collateral.balanceOf(solver.address);
+    const solverDebtBefore = await debt.balanceOf(solver.address);
     await pool.connect(solver).fillUp(toWei(100), MAX_SQRT - 1n, { gasLimit: 30_000_000 });
+    const solverColPaid = solverColBefore - (await collateral.balanceOf(solver.address));
+    const solverDebtReceived = (await debt.balanceOf(solver.address)) - solverDebtBefore;
+
+    // 0.5% tolerance — JS Math.sqrt precision in (sqrtHigh - sqrtLow)
+    expect(solverDebtReceived).to.be.closeTo(expectedDebtReceived, expectedDebtReceived / 200n);
+    expect(solverColPaid).to.be.closeTo(expectedColPaid, expectedColPaid / 200n);
 
     // Approve debt repayment for close
     await debt.connect(user1).approve(await pool.getAddress(), toWei(1000000));
@@ -214,19 +236,18 @@ describe("SoftbandsPool", function () {
     const oraclePrice = 1900;
     await oracle.setPrice(await collateral.getAddress(), toWei(oraclePrice));
 
-    // Option 1 pricing: solver pays oracle*fillFactor per collateral, not curve price.
-    //   idealDebt    = L * (√P_high - √P_low)        (V3 curve)
-    //   idealCol     = L * (1/√P_low - 1/√P_high)    (V3 curve)
-    //   actualDebt   = idealCol * oraclePrice * fillFactor
-    //   loss = idealDebt - actualDebt
+    // Per spec section 6.1: P_fill = P_hyp * (1 - discount(g))
+    //   stepActualIn = stepIdealIn * fillFactor       (in debt units)
+    //   loss          = stepIdealIn - stepActualIn = stepIdealIn * discount
+    // For full traversal of one tick:
+    //   idealDebt  = L * (√P_high - √P_low)            (V3 amount1)
+    //   loss       = idealDebt * discountMax           (since discount is capped here)
     const sqrtLow = Math.sqrt(1.0001 ** tickLower);
     const sqrtHigh = Math.sqrt(1.0001 ** tickUpper);
     const Lf = Number(L);
     const idealDebtF = Lf * (sqrtHigh - sqrtLow);
-    const idealColF = Lf * (1 / sqrtLow - 1 / sqrtHigh);
-    const fillFactor = 0.95; // 1 - discountMax
-    const actualDebtF = idealColF * oraclePrice * fillFactor;
-    const expectedLoss = BigInt(Math.round(idealDebtF - actualDebtF));
+    const discountMaxF = 0.05;
+    const expectedLoss = BigInt(Math.round(idealDebtF * discountMaxF));
 
     await pool.connect(solver).fill(toWei(100), MIN_SQRT + 1n, { gasLimit: 30_000_000 });
     const actualLoss = await pool.getPositionLoss(tokenId);
@@ -234,5 +255,301 @@ describe("SoftbandsPool", function () {
     // 0.5% tolerance — only error source is JS Math.sqrt precision
     const tolerance = expectedLoss / 200n;
     expect(actualLoss).to.be.closeTo(expectedLoss, tolerance);
+  });
+
+  it("Decimal-aware: 18-dec collateral / 6-dec debt produces correct cursor and accrues loss", async function () {
+    // Fresh deployment with mixed decimals (ETH-like 18 / USDC-like 6)
+    const MockERC20 = await ethers.getContractFactory("contracts2/mocks/MockERC20.sol:MockERC20");
+    const eth = await MockERC20.deploy("ETH", "ETH", 18);
+    const usdc = await MockERC20.deploy("USDC", "USDC", 6);
+
+    const MockOracle = await ethers.getContractFactory("MockOracle");
+    const oracle2 = await MockOracle.deploy();
+
+    const MockAavePool = await ethers.getContractFactory("MockAavePool");
+    const aave2 = await MockAavePool.deploy();
+    // pre-fund Aave with both tokens so it can supply borrows / withdraws
+    await eth.mint(await aave2.getAddress(), ethers.parseUnits("100", 18));
+    await usdc.mint(await aave2.getAddress(), ethers.parseUnits("1000000", 6));
+
+    const SoftbandsPool = await ethers.getContractFactory("SoftbandsPool");
+    const pool2 = await SoftbandsPool.deploy(
+      await eth.getAddress(),
+      await usdc.getAddress(),
+      TICK_SPACING,
+      await oracle2.getAddress(),
+      await aave2.getAddress(),
+      GAP_THRESHOLD,
+      CONVEXITY_K,
+      DISCOUNT_MAX,
+      LIQ_THRESHOLD
+    );
+
+    // Oracle prices in 1e18 scale (decimal-agnostic)
+    await oracle2.setPrice(await eth.getAddress(), toWei(2000));
+    await oracle2.setPrice(await usdc.getAddress(), toWei(1));
+
+    // Raw-units ratio = (colPrice * 10^debtDec) / (debtPrice * 10^colDec)
+    //                 = (2000e18 * 1e6) / (1e18 * 1e18) = 2e-9
+    // sqrtPriceX96 ≈ √(2e-9) · 2^96
+    const ratio = (2000 * 1e6) / 1e18; // 2e-9
+    const sqrtPriceX96 = BigInt(Math.floor(Math.sqrt(ratio) * 2 ** 96));
+    await pool2.initialize(sqrtPriceX96);
+
+    // Predicted tick: log(2e-9)/log(1.0001) ≈ -200312
+    const expectedTick = Math.floor(Math.log(ratio) / Math.log(1.0001));
+    const actualTick = Number((await pool2.slot0()).tick);
+    expect(actualTick).to.be.closeTo(expectedTick, 5);
+
+    // User funds + opens position
+    await eth.mint(user1.address, ethers.parseUnits("10", 18));
+    await eth.connect(user1).approve(await pool2.getAddress(), ethers.parseUnits("10", 18));
+
+    const currentTick = Number((await pool2.slot0()).tick);
+    const tickUpper = Math.floor(currentTick / TICK_SPACING) * TICK_SPACING;
+    const tickLower = tickUpper - TICK_SPACING;
+    const L = 10n ** 15n; // smaller L because raw amounts are skewed by decimals
+
+    const userUsdcBefore = await usdc.balanceOf(user1.address);
+    const tx = await pool2.connect(user1).openPosition(tickLower, tickUpper, L);
+    const tokenId = (await tx.wait()).logs.find(l => l.fragment?.name === "PositionOpened").args.tokenId;
+    const userUsdcAfter = await usdc.balanceOf(user1.address);
+    expect(userUsdcAfter - userUsdcBefore).to.be.gt(0); // user received borrowed USDC
+
+    expect(await pool2.getPositionLoss(tokenId)).to.equal(0);
+
+    // Drop ETH price 5%, solver fills
+    await oracle2.setPrice(await eth.getAddress(), toWei(1900));
+
+    await usdc.mint(solver.address, ethers.parseUnits("1000000", 6));
+    await usdc.connect(solver).approve(await pool2.getAddress(), ethers.parseUnits("1000000", 6));
+
+    const solverUsdcBefore = await usdc.balanceOf(solver.address);
+    const solverEthBefore = await eth.balanceOf(solver.address);
+    // budget is in raw collateral (ETH, 18 dec) — large enough to consume full position
+    await pool2.connect(solver).fill(ethers.parseUnits("1", 18), MIN_SQRT + 1n, { gasLimit: 30_000_000 });
+    const solverUsdcPaid = solverUsdcBefore - (await usdc.balanceOf(solver.address));
+    const solverEthReceived = (await eth.balanceOf(solver.address)) - solverEthBefore;
+
+    expect(solverUsdcPaid).to.be.gt(0);
+    expect(solverEthReceived).to.be.gt(0);
+    expect(await pool2.getPositionLoss(tokenId)).to.be.gt(0);
+  });
+
+  it("Borrow interest: user repays more than borrowed when borrow index grows", async function () {
+    const L = 1000000000000000000n;
+    const { tokenId } = await openPos(user1, L);
+
+    // No fill, no interest yet → debt = nominal, debtInterest = 0
+    const stOpen = await pool.getPositionState(tokenId);
+    expect(stOpen.debt).to.be.gt(0);
+    expect(stOpen.debtInterest).to.equal(0);
+
+    // Advance variableBorrowIndex by 5%
+    await aave.setIndex(await debt.getAddress(), true, (RAY * 105n) / 100n);
+
+    // State now reports debtInterest = 5% of nominal debt
+    const stAccrued = await pool.getPositionState(tokenId);
+    expect(stAccrued.debt).to.equal(stOpen.debt); // principal unchanged (no fill)
+    const expectedInterest = stAccrued.debt / 20n; // 5%
+    expect(stAccrued.debtInterest).to.be.closeTo(expectedInterest, expectedInterest / 100n);
+
+    // Close: user pays principal + interest = exactly what state predicted
+    await debt.mint(user1.address, toWei(1000));
+    await debt.connect(user1).approve(await pool.getAddress(), toWei(1000000));
+    const userDebtBefore = await debt.balanceOf(user1.address);
+    await pool.connect(user1).closePosition(tokenId);
+    const debtPaid = userDebtBefore - (await debt.balanceOf(user1.address));
+
+    expect(debtPaid).to.equal(stAccrued.debt + stAccrued.debtInterest);
+  });
+
+  it("Supply interest: user receives more collateral when liquidity index grows", async function () {
+    const L = 1000000000000000000n;
+    const { tokenId } = await openPos(user1, L);
+
+    const stOpen = await pool.getPositionState(tokenId);
+    expect(stOpen.collateral).to.be.gt(0);
+    expect(stOpen.collateralInterest).to.equal(0);
+    expect(stOpen.accumulatedLoss).to.equal(0);
+
+    // Advance liquidityIndex by 3%
+    await aave.setIndex(await collateral.getAddress(), false, (RAY * 103n) / 100n);
+
+    const stAccrued = await pool.getPositionState(tokenId);
+    expect(stAccrued.collateral).to.equal(stOpen.collateral); // no fill, principal unchanged
+    const expectedInterest = (stAccrued.collateral * 3n) / 100n;
+    expect(stAccrued.collateralInterest).to.be.closeTo(expectedInterest, expectedInterest / 100n);
+
+    // Close: user gets principal + interest (no loss)
+    await debt.connect(user1).approve(await pool.getAddress(), toWei(1000000));
+    const colBefore = await collateral.balanceOf(user1.address);
+    await pool.connect(user1).closePosition(tokenId);
+    const colReceived = (await collateral.balanceOf(user1.address)) - colBefore;
+
+    expect(colReceived).to.equal(stAccrued.collateral + stAccrued.collateralInterest);
+  });
+
+  it("getPositionState: itemized breakdown reflects principal, interest, and loss", async function () {
+    const L = 1000000000000000000n;
+    const { tokenId } = await openPos(user1, L);
+
+    // Right after open: principal > 0, no interest, no loss
+    let st = await pool.getPositionState(tokenId);
+    expect(st.collateral).to.be.gt(0);
+    expect(st.debt).to.be.gt(0);
+    expect(st.accumulatedLoss).to.equal(0);
+    expect(st.collateralInterest).to.equal(0);
+    expect(st.debtInterest).to.equal(0);
+
+    const debtAtOpen = st.debt;
+    const colAtOpen = st.collateral;
+
+    // Trigger a partial fill so loss accumulates and cursor moves into the position
+    await oracle.setPrice(await collateral.getAddress(), toWei(1900));
+    await pool.connect(solver).fill(25000000000000n, MIN_SQRT + 1n, { gasLimit: 30_000_000 });
+
+    st = await pool.getPositionState(tokenId);
+    expect(st.accumulatedLoss).to.be.gt(0); // loss recorded by auction
+    expect(st.collateral).to.be.lt(colAtOpen); // some collateral was sold
+    expect(st.debt).to.be.lte(debtAtOpen); // some debt was repaid by auction (cursor inside)
+
+    // Advance both indices
+    await aave.setIndex(await debt.getAddress(), true, (RAY * 110n) / 100n);    // 10% borrow
+    await aave.setIndex(await collateral.getAddress(), false, (RAY * 104n) / 100n); // 4% supply
+
+    const stAfter = await pool.getPositionState(tokenId);
+    // 10% growth on remaining nominal debt
+    const expectedDebtInterest = stAfter.debt / 10n;
+    expect(stAfter.debtInterest).to.be.closeTo(expectedDebtInterest, expectedDebtInterest / 100n);
+    // 4% growth on remaining nominal collateral
+    const expectedColInterest = (stAfter.collateral * 4n) / 100n;
+    expect(stAfter.collateralInterest).to.be.closeTo(expectedColInterest, expectedColInterest / 100n);
+    // Loss is unchanged by index growth
+    expect(stAfter.accumulatedLoss).to.equal(st.accumulatedLoss);
+  });
+
+  it("Interest + fill: borrow growth applies to remaining principal after fill", async function () {
+    const L = 1000000000000000000n;
+    const { tokenId } = await openPos(user1, L);
+    const stOpen = await pool.getPositionState(tokenId);
+
+    // Partial fill — cursor stops inside the position, leaving nominal debt > 0
+    await oracle.setPrice(await collateral.getAddress(), toWei(1900));
+    await pool.connect(solver).fill(25000000000000n, MIN_SQRT + 1n, { gasLimit: 30_000_000 });
+    await oracle.setPrice(await collateral.getAddress(), toWei(2000));
+
+    const stAfterFill = await pool.getPositionState(tokenId);
+    expect(stAfterFill.debt).to.be.lt(stOpen.debt); // some debt was repaid by auction
+    expect(stAfterFill.debt).to.be.gt(0); // partial — not fully consumed
+    expect(stAfterFill.accumulatedLoss).to.be.gt(0);
+
+    // Advance borrow index by 10%
+    await aave.setIndex(await debt.getAddress(), true, (RAY * 110n) / 100n);
+
+    const stAccrued = await pool.getPositionState(tokenId);
+    // Principal at cursor unchanged by index growth
+    expect(stAccrued.debt).to.equal(stAfterFill.debt);
+    // Interest = 10% of remaining nominal debt
+    const expectedInterest = stAccrued.debt / 10n;
+    expect(stAccrued.debtInterest).to.be.closeTo(expectedInterest, expectedInterest / 100n);
+
+    // Close pays exactly debt + debtInterest
+    await debt.mint(user1.address, toWei(1000));
+    await debt.connect(user1).approve(await pool.getAddress(), toWei(1000000));
+    const userDebtBefore = await debt.balanceOf(user1.address);
+    await pool.connect(user1).closePosition(tokenId);
+    const debtPaid = userDebtBefore - (await debt.balanceOf(user1.address));
+
+    expect(debtPaid).to.equal(stAccrued.debt + stAccrued.debtInterest);
+  });
+
+  it("liquidate reverts when position is healthy", async function () {
+    const L = 1000000000000000000n;
+    const { tokenId } = await openPos(user1, L);
+
+    // Push oracle UP — collateral gets more valuable in debt terms.
+    // At $2200, HF ≈ 1.10 > 1.05 threshold ⇒ healthy.
+    await oracle.setPrice(await collateral.getAddress(), toWei(2200));
+
+    expect(await pool.getHealthFactor(tokenId)).to.be.gt(toWei(1.05));
+    await expect(pool.connect(solver).liquidate(tokenId)).to.be.revertedWith("Healthy");
+  });
+
+  it("Unhealthy position liquidates and liquidator profits", async function () {
+    const L = 1000000000000000000n;
+    const { tokenId } = await openPos(user1, L);
+
+    // Drop oracle slightly — HF falls below 1.05 but stays above 1.0 (profit zone).
+    // At $2050: HF ≈ 1.025.
+    await oracle.setPrice(await collateral.getAddress(), toWei(2050));
+
+    const hf = await pool.getHealthFactor(tokenId);
+    expect(hf).to.be.gt(toWei(1.0));   // liquidator can profit
+    expect(hf).to.be.lt(toWei(1.05));  // below threshold, liquidatable
+
+    // Solver acts as liquidator (already pre-funded with debt+collateral in beforeEach)
+    const liqDebtBefore = await debt.balanceOf(solver.address);
+    const liqColBefore = await collateral.balanceOf(solver.address);
+
+    const tx = await pool.connect(solver).liquidate(tokenId);
+    const receipt = await tx.wait();
+    const ev = receipt.logs.find(l => l.fragment?.name === "PositionLiquidated").args;
+
+    const debtPaid = liqDebtBefore - (await debt.balanceOf(solver.address));
+    const colReceived = (await collateral.balanceOf(solver.address)) - liqColBefore;
+
+    expect(debtPaid).to.equal(ev.debtPaid);
+    expect(colReceived).to.equal(ev.collateralSeized);
+    expect(ev.healthFactorX18).to.equal(hf);
+
+    // Liquidator profit (USD): col × $2050 > debt × $1
+    const colUsd = (colReceived * 2050n);
+    const debtUsd = (debtPaid * 1n);
+    expect(colUsd).to.be.gt(debtUsd);
+
+    // Position is gone (HF on a wiped position returns max-uint)
+    expect(await pool.getHealthFactor(tokenId)).to.equal(2n ** 256n - 1n);
+  });
+
+  it("Configurable threshold: position healthy at 1.05 but liquidatable at 1.10", async function () {
+    const L = 1000000000000000000n;
+
+    // Deploy a second pool with threshold 1.10 (reuses same tokens/oracle/aave)
+    const SoftbandsPool = await ethers.getContractFactory("SoftbandsPool");
+    const pool2 = await SoftbandsPool.deploy(
+      await collateral.getAddress(),
+      await debt.getAddress(),
+      TICK_SPACING,
+      await oracle.getAddress(),
+      await aave.getAddress(),
+      GAP_THRESHOLD,
+      CONVEXITY_K,
+      DISCOUNT_MAX,
+      toWei(1.10)
+    );
+
+    // Initialize and approve for the new pool
+    const sqrtPriceX96 = 3543191142285914205922034323968n;
+    await pool2.initialize(sqrtPriceX96);
+    await collateral.connect(user1).approve(await pool2.getAddress(), toWei(1000));
+    await debt.connect(solver).approve(await pool2.getAddress(), toWei(1000000));
+
+    // Open identical position in both pools
+    const { tokenId: id1 } = await openPos(user1, L);
+    const currentTick = Number((await pool2.slot0()).tick);
+    const tickUpper = Math.floor(currentTick / TICK_SPACING) * TICK_SPACING;
+    const tickLower = tickUpper - TICK_SPACING;
+    const tx2 = await pool2.connect(user1).openPosition(tickLower, tickUpper, L);
+    const id2 = (await tx2.wait()).logs.find(l => l.fragment?.name === "PositionOpened").args.tokenId;
+
+    // Push oracle to $2150 → HF ≈ 1.075. Between the two thresholds.
+    await oracle.setPrice(await collateral.getAddress(), toWei(2150));
+
+    expect(await pool.getHealthFactor(id1)).to.be.gt(toWei(1.05));   // pool1: healthy
+    expect(await pool2.getHealthFactor(id2)).to.be.lt(toWei(1.10));  // pool2: liquidatable
+
+    await expect(pool.connect(solver).liquidate(id1)).to.be.revertedWith("Healthy");
+    await pool2.connect(solver).liquidate(id2); // succeeds
   });
 });

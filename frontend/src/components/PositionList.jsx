@@ -10,7 +10,7 @@ export default function PositionList({ positions, loading }) {
     <div className={styles.container}>
       <h2 className={styles.title}>Your Positions</h2>
       {positions.length === 0 ? (
-        <p className={styles.empty}>No positions found. Create one using Mint.</p>
+        <p className={styles.empty}>No positions found. Create one using Open.</p>
       ) : (
         <div className={styles.grid}>
           {positions.map((pos) => (
