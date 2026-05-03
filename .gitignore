@@ -27,3 +27,12 @@ ignition/deployments/chain-31337
 /edr-cache
 
 texput.log
+
+/contracts
+
+/test
+
+/simulation
+
+/onetime_utils
+

@@ -1,12 +1,16 @@
-import { fmtEther, fmtHealthX18, healthColorX18, fmtTickPrice } from '../utils/format';
+import { useContracts } from '../context/ContractContext';
+import { fmtUnits, fmtHealthX18, healthColorX18, fmtTickPrice } from '../utils/format';
 import styles from './PositionCard.module.css';
 
 export default function PositionCard({ position }) {
+  const { contracts } = useContracts();
+  const colDec = contracts?.collateralDecimals;
+  const debtDec = contracts?.debtDecimals;
   const {
     tokenId, tickLower, tickUpper, liquidity,
     collateral, debt, accumulatedLoss,
     collateralInterest, debtInterest,
-    healthFactor, totalLoss,
+    healthFactor,
   } = position;
 
   const hColor = healthColorX18(healthFactor);
@@ -30,27 +34,27 @@ export default function PositionCard({ position }) {
       <div className={styles.stats}>
         <div className={styles.stat}>
           <span className={styles.label}>Liquidity (L)</span>
-          <span className={styles.value}>{fmtEther(liquidity)}</span>
+          <span className={styles.value}>{liquidity.toString()}</span>
         </div>
         <div className={styles.stat}>
           <span className={styles.label}>Collateral</span>
-          <span className={styles.value}>{fmtEther(collateral)}</span>
+          <span className={styles.value}>{fmtUnits(collateral, colDec)}</span>
         </div>
         <div className={styles.stat}>
           <span className={styles.label}>Debt</span>
-          <span className={styles.value}>{fmtEther(debt)}</span>
+          <span className={styles.value}>{fmtUnits(debt, debtDec)}</span>
         </div>
         <div className={styles.stat}>
           <span className={styles.label}>Collateral interest</span>
-          <span className={styles.value}>{fmtEther(collateralInterest)}</span>
+          <span className={styles.value}>{fmtUnits(collateralInterest, colDec)}</span>
         </div>
         <div className={styles.stat}>
           <span className={styles.label}>Debt interest</span>
-          <span className={styles.value}>{fmtEther(debtInterest)}</span>
+          <span className={styles.value}>{fmtUnits(debtInterest, debtDec)}</span>
         </div>
         <div className={styles.stat}>
           <span className={styles.label}>Accumulated loss</span>
-          <span className={styles.value}>{fmtEther(accumulatedLoss)}</span>
+          <span className={styles.value}>{fmtUnits(accumulatedLoss, debtDec)}</span>
         </div>
         <div className={styles.stat}>
           <span className={styles.label}>Tick range</span>

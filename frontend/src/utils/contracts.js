@@ -24,3 +24,19 @@ export function getOracleContract(address, signerOrProvider) {
 export function getAaveContract(address, signerOrProvider) {
   return new Contract(address, MockAavePoolArtifact.abi, signerOrProvider);
 }
+
+// Safe approval pattern that handles Tether-style tokens which revert on
+// approve(spender, X) when current allowance is already non-zero.
+// Strategy: try direct approve first (1 tx for normal tokens). If it reverts,
+// fall back to approve(0) + approve(amount) (2 txs).
+export async function safeApprove(token, spender, amount) {
+  try {
+    const tx = await token.approve(spender, amount);
+    await tx.wait();
+  } catch (e) {
+    const reset = await token.approve(spender, 0);
+    await reset.wait();
+    const tx = await token.approve(spender, amount);
+    await tx.wait();
+  }
+}

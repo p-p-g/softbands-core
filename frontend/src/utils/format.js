@@ -9,6 +9,22 @@ export function fmtEther(value) {
   return num.toLocaleString('en-US', { maximumFractionDigits: 4 });
 }
 
+export function fmtUnits(value, decimals) {
+  if (value == null) return '0';
+  const str = formatUnits(value, decimals ?? 18);
+  const num = parseFloat(str);
+  if (num === 0) return '0';
+  if (Math.abs(num) < 0.0001) return num.toExponential(2);
+  return num.toLocaleString('en-US', { maximumFractionDigits: 6 });
+}
+
+// Convert a raw token amount → 1e18-scaled USD using a 1e18-scaled price
+export function rawToUsdScaled(rawAmount, priceE18, decimals) {
+  if (rawAmount == null || priceE18 == null) return 0n;
+  const ten = 10n ** BigInt(decimals ?? 18);
+  return (BigInt(rawAmount) * BigInt(priceE18)) / ten;
+}
+
 export function fmtRay(value) {
   if (value == null) return '1';
   return formatUnits(value, 27);

@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
 import { parseEther, parseUnits } from 'ethers';
 import { useContracts } from '../context/ContractContext';
-import { GAS_OVERRIDE, MIN_SQRT_RATIO, MAX_SQRT_RATIO, RAY } from '../utils/constants';
-import { fmtEther, fmtRay, shortAddr } from '../utils/format';
+import { GAS_OVERRIDE, MIN_SQRT_RATIO, MAX_SQRT_RATIO } from '../utils/constants';
+import { safeApprove } from '../utils/contracts';
+import { fmtEther, shortAddr } from '../utils/format';
 import { useTxState } from '../hooks/useTxState';
 import TxStatus from './TxStatus';
 import styles from './AdminPanel.module.css';
@@ -75,17 +76,21 @@ function FillSection({ onSuccess }) {
   const [maxAmount, setMaxAmount] = useState('100');
   const { tx, execute, setSuccess, isPending } = useTxState();
 
+  // For fill (down): solver pays debt, receives collateral. Output amount is in collateralDecimals.
+  // For fillUp (up): solver pays collateral, receives debt. Output amount is in debtDecimals.
+  const outputDecimals = direction === 'down' ? contracts?.collateralDecimals : contracts?.debtDecimals;
+
   const handleFill = async (e) => {
     e.preventDefault();
     if (!contracts || !maxAmount) return;
     const ok = await execute(async (setPending) => {
-      setPending(`Approving ${direction === 'down' ? 'debt' : 'collateral'} token...`);
       const token = direction === 'down' ? contracts.debt : contracts.collateral;
-      const approveTx = await token.approve(contracts.addresses.pool, parseEther('1000000000'));
-      await approveTx.wait();
+      const amt = parseUnits(maxAmount, outputDecimals);
+      const approveAmount = amt * 1000n; // generous buffer (oracle conversion + discount)
+      setPending(`Approving ${direction === 'down' ? 'debt' : 'collateral'} token...`);
+      await safeApprove(token, contracts.addresses.pool, approveAmount);
 
       setPending(`Running ${direction === 'down' ? 'fill' : 'fillUp'}...`);
-      const amt = parseEther(maxAmount);
       const fillTx = direction === 'down'
         ? await contracts.pool.fill(amt, MIN_SQRT_RATIO + 1n, GAS_OVERRIDE)
         : await contracts.pool.fillUp(amt, MAX_SQRT_RATIO - 1n, GAS_OVERRIDE);
@@ -122,7 +127,7 @@ function FillSection({ onSuccess }) {
   );
 }
 
-function LiquidateSection({ positions, onSuccess }) {
+function LiquidateSection({ onSuccess }) {
   const { contracts } = useContracts();
   const [tokenId, setTokenId] = useState('');
   const { tx, execute, setSuccess, isPending } = useTxState();
@@ -131,9 +136,11 @@ function LiquidateSection({ positions, onSuccess }) {
     e.preventDefault();
     if (!contracts || !tokenId) return;
     const ok = await execute(async (setPending) => {
+      // Read state to know roughly how much debt the liquidator will pay
+      const state = await contracts.pool.getPositionState(tokenId);
+      const debtToRepay = (state.debt + state.debtInterest) * 2n;
       setPending('Approving debt for full repayment...');
-      const approveTx = await contracts.debt.approve(contracts.addresses.pool, parseEther('1000000000'));
-      await approveTx.wait();
+      await safeApprove(contracts.debt, contracts.addresses.pool, debtToRepay * 10n);
       setPending('Liquidating position...');
       const liqTx = await contracts.pool.liquidate(tokenId, GAS_OVERRIDE);
       await liqTx.wait();
@@ -211,13 +218,13 @@ function AaveIndexSection({ onSuccess }) {
   );
 }
 
-export default function AdminPanel({ positions, onSuccess }) {
+export default function AdminPanel({ onSuccess }) {
   return (
     <div className={styles.panel}>
       <h2 className={styles.title}>Admin Panel</h2>
       <OraclePriceSection onSuccess={onSuccess} />
       <FillSection onSuccess={onSuccess} />
-      <LiquidateSection positions={positions} onSuccess={onSuccess} />
+      <LiquidateSection onSuccess={onSuccess} />
       <AaveIndexSection onSuccess={onSuccess} />
     </div>
   );

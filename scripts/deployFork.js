@@ -139,12 +139,18 @@ async function main() {
 
   console.log("\nFunding accounts via impersonation...");
 
-  // Borrower: 5 WBTC
+  // Borrower: 5 WBTC + 100 USDT buffer (to cover Aave interest accrual on close)
   await impersonateAndTransfer(
     ARB.WBTC, ARB.WBTC_WHALE, [borrower.address],
     5n * (10n ** BigInt(wbtcDec))
   );
   console.log(`  ✓ Borrower ${borrower.address} got 5 WBTC`);
+
+  await impersonateAndTransfer(
+    ARB.USDT, ARB.USDT_WHALE, [borrower.address],
+    100n * (10n ** BigInt(usdtDec))
+  );
+  console.log(`  ✓ Borrower ${borrower.address} got 100 USDT (interest buffer)`);
 
   // Solver: 1,000,000 USDT
   await impersonateAndTransfer(
@@ -154,11 +160,12 @@ async function main() {
   console.log(`  ✓ Solver   ${solver.address} got 1,000,000 USDT`);
 
   // ── Print role summary with import keys ─────────────────────
-  // Hardhat default mnemonic — these private keys are public knowledge
+  // From anvil --mnemonic-seed-unsafe 12345 (deterministic; avoids EIP-7702 conflicts
+  // that pollute the standard Hardhat test mnemonic on real Arbitrum)
   const HARDHAT_KEYS = [
-    "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80", // #0
-    "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d", // #1
-    "0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a", // #2
+    "0x67ec83bd594ebfd0bf8b489925d9dce9528cb938e7e55065d8b2ae745b261b9a", // #0
+    "0x6b8709c1c2ce3ed727ced0994eabc21accefe8ef3b53556d0c0adc18c02c259b", // #1
+    "0x0dc39e06552adf08b57166edede0a390ed7640c7095280dd9329135f074fafea", // #2
   ];
   console.log("\n═════════════════════════════════════════════");
   console.log(" Roles (import these keys into MetaMask)");

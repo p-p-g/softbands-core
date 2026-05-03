@@ -27,7 +27,11 @@ module.exports = {
       chainId: 31337,
       blockGasLimit: 1_000_000_000,
       allowUnlimitedContractSize: true,
-      hardfork: "berlin",
+      hardfork: "shanghai",
+      forking: {
+        url: process.env.ARBITRUM_RPC_URL || "https://arb-mainnet.g.alchemy.com/v2/_1Vc89VgWt8zgRoT8TV8X",
+        blockNumber: 458632000,
+      },
     },
     localhost: {
       url: "http://127.0.0.1:8545",

@@ -1,8 +1,8 @@
 import { useState } from 'react';
-import { parseEther } from 'ethers';
 import { useContracts } from '../context/ContractContext';
+import { safeApprove } from '../utils/contracts';
 import { GAS_OVERRIDE } from '../utils/constants';
-import { fmtEther } from '../utils/format';
+import { fmtUnits } from '../utils/format';
 import { useTxState } from '../hooks/useTxState';
 import PositionSelect from './PositionSelect';
 import TxStatus from './TxStatus';
@@ -13,14 +13,16 @@ export default function ClosePositionForm({ positions, onSuccess }) {
   const [tokenId, setTokenId] = useState('');
   const { tx, execute, setSuccess, isPending } = useTxState();
   const selected = PositionSelect.useSelected(positions, tokenId);
+  const debtDec = contracts?.debtDecimals;
+  const colDec = contracts?.collateralDecimals;
 
   const handleClose = async () => {
     if (!contracts || !tokenId || !selected) return;
 
     const ok = await execute(async (setPending) => {
+      const debtToRepay = (selected.debt + selected.debtInterest) * 2n; // buffer
       setPending('Approving debt token (for repay)...');
-      const approveTx = await contracts.debt.approve(contracts.addresses.pool, parseEther('1000000000'));
-      await approveTx.wait();
+      await safeApprove(contracts.debt, contracts.addresses.pool, debtToRepay * 10n);
 
       setPending('Closing position...');
       const closeTx = await contracts.pool.closePosition(tokenId, GAS_OVERRIDE);
@@ -35,13 +37,13 @@ export default function ClosePositionForm({ positions, onSuccess }) {
     <div className={styles.form}>
       <PositionSelect
         positions={positions} value={tokenId} onChange={setTokenId}
-        labelFn={(p) => `debt: ${fmtEther(p.debt + p.debtInterest)}`}
+        labelFn={(p) => `debt: ${fmtUnits(p.debt + p.debtInterest, debtDec)}`}
       />
       {selected && (
         <div className={styles.hint}>
-          <div>Collateral to receive: {fmtEther(selected.collateral + selected.collateralInterest)}</div>
-          <div>Debt to repay: {fmtEther(selected.debt + selected.debtInterest)}</div>
-          <div>Loss to absorb: {fmtEther(selected.accumulatedLoss)}</div>
+          <div>Collateral to receive: {fmtUnits(selected.collateral + selected.collateralInterest, colDec)}</div>
+          <div>Debt to repay: {fmtUnits(selected.debt + selected.debtInterest, debtDec)}</div>
+          <div>Loss to absorb: {fmtUnits(selected.accumulatedLoss, debtDec)}</div>
         </div>
       )}
       <button className={styles.submitBtn} onClick={handleClose} disabled={!tokenId || isPending}>

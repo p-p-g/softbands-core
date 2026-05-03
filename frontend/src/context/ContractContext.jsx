@@ -26,20 +26,34 @@ export function ContractProvider({ children }) {
     async function init() {
       try {
         const pool = getPoolContract(deployedAddresses.pool, signer);
+        const collateral = getERC20Contract(deployedAddresses.collateral, signer);
+        const debt = getERC20Contract(deployedAddresses.debt, signer);
 
-        const [tickSpacing] = await Promise.all([
+        // Read decimals from chain if not provided in deployedAddresses
+        const colDecPromise = deployedAddresses.collateralDecimals != null
+          ? Promise.resolve(deployedAddresses.collateralDecimals)
+          : collateral.decimals();
+        const debtDecPromise = deployedAddresses.debtDecimals != null
+          ? Promise.resolve(deployedAddresses.debtDecimals)
+          : debt.decimals();
+
+        const [tickSpacing, collateralDecimals, debtDecimals] = await Promise.all([
           pool.tickSpacing(),
+          colDecPromise,
+          debtDecPromise,
         ]);
 
         setContracts({
           pool,
           positionNFT: getPositionNFTContract(deployedAddresses.positionNFT, signer),
-          collateral: getERC20Contract(deployedAddresses.collateral, signer),
-          debt: getERC20Contract(deployedAddresses.debt, signer),
+          collateral,
+          debt,
           oracle: getOracleContract(deployedAddresses.oracle, signer),
           aave: getAaveContract(deployedAddresses.aave, signer),
           addresses: deployedAddresses,
           tickSpacing: Number(tickSpacing),
+          collateralDecimals: Number(collateralDecimals),
+          debtDecimals: Number(debtDecimals),
         });
       } catch (err) {
         console.error('Contract init error:', err);

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
-import { parseEther } from 'ethers';
+import { parseUnits } from 'ethers';
 import { useContracts } from '../context/ContractContext';
+import { safeApprove } from '../utils/contracts';
 import { useProtocolState } from '../hooks/useProtocolState';
 import { GAS_OVERRIDE } from '../utils/constants';
 import {
@@ -9,7 +10,7 @@ import {
   collateralFromLiquidity,
   debtFromLiquidity,
 } from '../utils/tickMath';
-import { fmtEther, fmtTickPrice } from '../utils/format';
+import { fmtUnits, fmtEther, fmtTickPrice, rawToUsdScaled } from '../utils/format';
 import { useTxState } from '../hooks/useTxState';
 import TxStatus from './TxStatus';
 import styles from './ActionPanel.module.css';
@@ -31,25 +32,26 @@ export default function OpenPositionForm({ onSuccess }) {
   }, [state, contracts, tickLower, tickUpper]);
 
   const preview = useMemo(() => {
-    if (!tickLower || !tickUpper || !debt || !state) return null;
+    if (!tickLower || !tickUpper || !debt || !state || !contracts) return null;
     try {
-      const debtWei = parseEther(debt);
+      const debtRaw = parseUnits(debt, contracts.debtDecimals);
       const tl = Number(tickLower);
       const tu = Number(tickUpper);
+      const spacing = contracts.tickSpacing;
       if (tl >= tu) return { error: 'Tick lower must be < tick upper' };
-      const L = liquidityFromDebt(debtWei, tl, tu);
+      if (tl % spacing !== 0) return { error: `Tick lower must be a multiple of ${spacing}` };
+      if (tu % spacing !== 0) return { error: `Tick upper must be a multiple of ${spacing}` };
+      const L = liquidityFromDebt(debtRaw, tl, tu);
       if (L === 0n) return { error: 'Cannot compute liquidity for this range' };
       const actualDebt = debtFromLiquidity(L, tl, tu);
       const collateral = collateralFromLiquidity(L, tl, tu, state.currentTick);
-      // USD values (prices are 1e18-scaled; amounts are 1e18-scaled tokens)
-      const ONE = 10n ** 18n;
-      const debtUsd = (actualDebt * BigInt(state.debtPrice)) / ONE;
-      const colUsd = (collateral * BigInt(state.colPrice)) / ONE;
+      const debtUsd = rawToUsdScaled(actualDebt, state.debtPrice, contracts.debtDecimals);
+      const colUsd = rawToUsdScaled(collateral, state.colPrice, contracts.collateralDecimals);
       return { L, actualDebt, collateral, debtUsd, colUsd };
     } catch (e) {
       return { error: e.message };
     }
-  }, [tickLower, tickUpper, debt, state]);
+  }, [tickLower, tickUpper, debt, state, contracts]);
 
   const handleOpen = async (e) => {
     e.preventDefault();
@@ -57,8 +59,9 @@ export default function OpenPositionForm({ onSuccess }) {
 
     const ok = await execute(async (setPending) => {
       setPending('Approving collateral...');
-      const approveTx = await contracts.collateral.approve(contracts.addresses.pool, parseEther('1000000000'));
-      await approveTx.wait();
+      // Approve a finite, generous amount instead of MaxUint256
+      const approveAmount = preview.collateral * 1000n;
+      await safeApprove(contracts.collateral, contracts.addresses.pool, approveAmount);
 
       setPending('Opening position...');
       const openTx = await contracts.pool.openPosition(
@@ -102,8 +105,8 @@ export default function OpenPositionForm({ onSuccess }) {
       )}
       {preview && !preview.error && (
         <div className={styles.hint}>
-          <div>Debt borrowed: {fmtEther(preview.actualDebt)} (≈ ${fmtEther(preview.debtUsd)})</div>
-          <div>Collateral required: {fmtEther(preview.collateral)} (≈ ${fmtEther(preview.colUsd)})</div>
+          <div>Debt borrowed: {fmtUnits(preview.actualDebt, contracts.debtDecimals)} (≈ ${fmtEther(preview.debtUsd)})</div>
+          <div>Collateral required: {fmtUnits(preview.collateral, contracts.collateralDecimals)} (≈ ${fmtEther(preview.colUsd)})</div>
         </div>
       )}
 
