@@ -1,3 +1,4 @@
+require("ts-node/register/transpile-only");
 require("@nomicfoundation/hardhat-toolbox");
 
 /** @type import('hardhat/config').HardhatUserConfig */
@@ -28,10 +29,14 @@ module.exports = {
       blockGasLimit: 1_000_000_000,
       allowUnlimitedContractSize: true,
       hardfork: "shanghai",
-      forking: {
-        url: process.env.ARBITRUM_RPC_URL || "https://arb-mainnet.g.alchemy.com/v2/_1Vc89VgWt8zgRoT8TV8X",
-        blockNumber: 458632000,
-      },
+      // Forking enabled only when FORK=1 (e.g. for deployFork.js).
+      // Tests run faster without forking since they use Mock contracts.
+      ...(process.env.FORK === "1" && {
+        forking: {
+          url: process.env.ARBITRUM_RPC_URL || "https://arb-mainnet.g.alchemy.com/v2/_1Vc89VgWt8zgRoT8TV8X",
+          blockNumber: 458632000,
+        },
+      }),
     },
     localhost: {
       url: "http://127.0.0.1:8545",

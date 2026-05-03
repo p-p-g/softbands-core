@@ -1,11 +1,24 @@
-const { expect } = require("chai");
-const { ethers } = require("hardhat");
+import { expect } from "chai";
+import { ethers } from "hardhat";
+import { HardhatEthersSigner } from "@nomicfoundation/hardhat-ethers/signers";
+import {
+  SoftbandsPool,
+  MockERC20,
+  MockOracle,
+  MockAavePool,
+} from "../typechain-types";
 
 describe("SoftbandsPool", function () {
-  let pool, collateral, debt, oracle, aave;
-  let user1, user2, solver;
+  let pool: SoftbandsPool;
+  let collateral: MockERC20;
+  let debt: MockERC20;
+  let oracle: MockOracle;
+  let aave: MockAavePool;
+  let user1: HardhatEthersSigner;
+  let user2: HardhatEthersSigner;
+  let solver: HardhatEthersSigner;
 
-  const toWei = (n) => ethers.parseEther(n.toString());
+  const toWei = (n: number | string): bigint => ethers.parseEther(n.toString());
   const TICK_SPACING = 50;
 
   // Auction params
@@ -23,20 +36,20 @@ describe("SoftbandsPool", function () {
   beforeEach(async function () {
     [, user1, user2, solver] = await ethers.getSigners();
 
-    const MockERC20 = await ethers.getContractFactory("contracts2/mocks/MockERC20.sol:MockERC20");
-    collateral = await MockERC20.deploy("Collateral", "COL", 18);
-    debt = await MockERC20.deploy("Debt", "DEBT", 18);
+    const MockERC20Factory = await ethers.getContractFactory("contracts2/mocks/MockERC20.sol:MockERC20");
+    collateral = (await MockERC20Factory.deploy("Collateral", "COL", 18)) as unknown as MockERC20;
+    debt = (await MockERC20Factory.deploy("Debt", "DEBT", 18)) as unknown as MockERC20;
 
-    const MockOracle = await ethers.getContractFactory("MockOracle");
-    oracle = await MockOracle.deploy();
+    const MockOracleFactory = await ethers.getContractFactory("MockOracle");
+    oracle = (await MockOracleFactory.deploy()) as unknown as MockOracle;
 
-    const MockAavePool = await ethers.getContractFactory("MockAavePool");
-    aave = await MockAavePool.deploy();
+    const MockAavePoolFactory = await ethers.getContractFactory("MockAavePool");
+    aave = (await MockAavePoolFactory.deploy()) as unknown as MockAavePool;
     // Pre-fund Aave with extra collateral for testing (covers losses from fills)
     await collateral.mint(await aave.getAddress(), toWei(100));
 
-    const SoftbandsPool = await ethers.getContractFactory("SoftbandsPool");
-    pool = await SoftbandsPool.deploy(
+    const SoftbandsPoolFactory = await ethers.getContractFactory("SoftbandsPool");
+    pool = (await SoftbandsPoolFactory.deploy(
       await collateral.getAddress(),
       await debt.getAddress(),
       TICK_SPACING,
@@ -46,7 +59,7 @@ describe("SoftbandsPool", function () {
       CONVEXITY_K,
       DISCOUNT_MAX,
       LIQ_THRESHOLD
-    );
+    )) as unknown as SoftbandsPool;
 
     await oracle.setPrice(await collateral.getAddress(), toWei(2000));
     await oracle.setPrice(await debt.getAddress(), toWei(1));
@@ -68,14 +81,24 @@ describe("SoftbandsPool", function () {
     await collateral.connect(solver).approve(await pool.getAddress(), toWei(1000));
   });
 
-
-  async function openPos(user, L) {
-    const currentTick = Number((await pool.slot0()).tick);
+  async function openPos(
+    user: HardhatEthersSigner,
+    L: bigint,
+    targetPool: SoftbandsPool = pool
+  ): Promise<{ tokenId: bigint; tickLower: number; tickUpper: number }> {
+    const slot = await targetPool.slot0();
+    const currentTick = Number(slot.tick);
     const tickUpper = Math.floor(currentTick / TICK_SPACING) * TICK_SPACING;
     const tickLower = tickUpper - TICK_SPACING;
-    const tx = await pool.connect(user).openPosition(tickLower, tickUpper, L);
-    const tokenId = (await tx.wait()).logs.find(l => l.fragment?.name === "PositionOpened").args.tokenId;
-    return { tokenId, tickLower, tickUpper };
+    const tx = await targetPool.connect(user).openPosition(tickLower, tickUpper, L);
+    const receipt = await tx.wait();
+    if (!receipt) throw new Error("no receipt");
+    const event = receipt.logs.find(
+      (l): l is typeof l & { fragment: { name: string }; args: { tokenId: bigint } } =>
+        "fragment" in l && (l as { fragment?: { name: string } }).fragment?.name === "PositionOpened"
+    );
+    if (!event) throw new Error("PositionOpened event not found");
+    return { tokenId: event.args.tokenId, tickLower, tickUpper };
   }
 
   it("Solver fills when oracle price drops, position takes loss", async function () {
@@ -259,21 +282,21 @@ describe("SoftbandsPool", function () {
 
   it("Decimal-aware: 18-dec collateral / 6-dec debt produces correct cursor and accrues loss", async function () {
     // Fresh deployment with mixed decimals (ETH-like 18 / USDC-like 6)
-    const MockERC20 = await ethers.getContractFactory("contracts2/mocks/MockERC20.sol:MockERC20");
-    const eth = await MockERC20.deploy("ETH", "ETH", 18);
-    const usdc = await MockERC20.deploy("USDC", "USDC", 6);
+    const MockERC20Factory = await ethers.getContractFactory("contracts2/mocks/MockERC20.sol:MockERC20");
+    const eth = (await MockERC20Factory.deploy("ETH", "ETH", 18)) as unknown as MockERC20;
+    const usdc = (await MockERC20Factory.deploy("USDC", "USDC", 6)) as unknown as MockERC20;
 
-    const MockOracle = await ethers.getContractFactory("MockOracle");
-    const oracle2 = await MockOracle.deploy();
+    const MockOracleFactory = await ethers.getContractFactory("MockOracle");
+    const oracle2 = (await MockOracleFactory.deploy()) as unknown as MockOracle;
 
-    const MockAavePool = await ethers.getContractFactory("MockAavePool");
-    const aave2 = await MockAavePool.deploy();
+    const MockAavePoolFactory = await ethers.getContractFactory("MockAavePool");
+    const aave2 = (await MockAavePoolFactory.deploy()) as unknown as MockAavePool;
     // pre-fund Aave with both tokens so it can supply borrows / withdraws
     await eth.mint(await aave2.getAddress(), ethers.parseUnits("100", 18));
     await usdc.mint(await aave2.getAddress(), ethers.parseUnits("1000000", 6));
 
-    const SoftbandsPool = await ethers.getContractFactory("SoftbandsPool");
-    const pool2 = await SoftbandsPool.deploy(
+    const SoftbandsPoolFactory = await ethers.getContractFactory("SoftbandsPool");
+    const pool2 = (await SoftbandsPoolFactory.deploy(
       await eth.getAddress(),
       await usdc.getAddress(),
       TICK_SPACING,
@@ -283,7 +306,7 @@ describe("SoftbandsPool", function () {
       CONVEXITY_K,
       DISCOUNT_MAX,
       LIQ_THRESHOLD
-    );
+    )) as unknown as SoftbandsPool;
 
     // Oracle prices in 1e18 scale (decimal-agnostic)
     await oracle2.setPrice(await eth.getAddress(), toWei(2000));
@@ -298,21 +321,30 @@ describe("SoftbandsPool", function () {
 
     // Predicted tick: log(2e-9)/log(1.0001) ≈ -200312
     const expectedTick = Math.floor(Math.log(ratio) / Math.log(1.0001));
-    const actualTick = Number((await pool2.slot0()).tick);
+    const slot = await pool2.slot0();
+    const actualTick = Number(slot.tick);
     expect(actualTick).to.be.closeTo(expectedTick, 5);
 
     // User funds + opens position
     await eth.mint(user1.address, ethers.parseUnits("10", 18));
     await eth.connect(user1).approve(await pool2.getAddress(), ethers.parseUnits("10", 18));
 
-    const currentTick = Number((await pool2.slot0()).tick);
+    const slot2 = await pool2.slot0();
+    const currentTick = Number(slot2.tick);
     const tickUpper = Math.floor(currentTick / TICK_SPACING) * TICK_SPACING;
     const tickLower = tickUpper - TICK_SPACING;
     const L = 10n ** 15n; // smaller L because raw amounts are skewed by decimals
 
     const userUsdcBefore = await usdc.balanceOf(user1.address);
     const tx = await pool2.connect(user1).openPosition(tickLower, tickUpper, L);
-    const tokenId = (await tx.wait()).logs.find(l => l.fragment?.name === "PositionOpened").args.tokenId;
+    const receipt = await tx.wait();
+    if (!receipt) throw new Error("no receipt");
+    const event = receipt.logs.find(
+      (l): l is typeof l & { fragment: { name: string }; args: { tokenId: bigint } } =>
+        "fragment" in l && (l as { fragment?: { name: string } }).fragment?.name === "PositionOpened"
+    );
+    if (!event) throw new Error("PositionOpened event not found");
+    const tokenId = event.args.tokenId;
     const userUsdcAfter = await usdc.balanceOf(user1.address);
     expect(userUsdcAfter - userUsdcBefore).to.be.gt(0); // user received borrowed USDC
 
@@ -494,14 +526,23 @@ describe("SoftbandsPool", function () {
 
     const tx = await pool.connect(solver).liquidate(tokenId);
     const receipt = await tx.wait();
-    const ev = receipt.logs.find(l => l.fragment?.name === "PositionLiquidated").args;
+    if (!receipt) throw new Error("no receipt");
+    const ev = receipt.logs.find(
+      (l): l is typeof l & {
+        fragment: { name: string };
+        args: { debtPaid: bigint; collateralSeized: bigint; healthFactorX18: bigint };
+      } =>
+        "fragment" in l &&
+        (l as { fragment?: { name: string } }).fragment?.name === "PositionLiquidated"
+    );
+    if (!ev) throw new Error("PositionLiquidated event not found");
 
     const debtPaid = liqDebtBefore - (await debt.balanceOf(solver.address));
     const colReceived = (await collateral.balanceOf(solver.address)) - liqColBefore;
 
-    expect(debtPaid).to.equal(ev.debtPaid);
-    expect(colReceived).to.equal(ev.collateralSeized);
-    expect(ev.healthFactorX18).to.equal(hf);
+    expect(debtPaid).to.equal(ev.args.debtPaid);
+    expect(colReceived).to.equal(ev.args.collateralSeized);
+    expect(ev.args.healthFactorX18).to.equal(hf);
 
     // Liquidator profit (USD): col × $2050 > debt × $1
     const colUsd = (colReceived * 2050n);
@@ -516,8 +557,8 @@ describe("SoftbandsPool", function () {
     const L = 1000000000000000000n;
 
     // Deploy a second pool with threshold 1.10 (reuses same tokens/oracle/aave)
-    const SoftbandsPool = await ethers.getContractFactory("SoftbandsPool");
-    const pool2 = await SoftbandsPool.deploy(
+    const SoftbandsPoolFactory = await ethers.getContractFactory("SoftbandsPool");
+    const pool2 = (await SoftbandsPoolFactory.deploy(
       await collateral.getAddress(),
       await debt.getAddress(),
       TICK_SPACING,
@@ -527,7 +568,7 @@ describe("SoftbandsPool", function () {
       CONVEXITY_K,
       DISCOUNT_MAX,
       toWei(1.10)
-    );
+    )) as unknown as SoftbandsPool;
 
     // Initialize and approve for the new pool
     const sqrtPriceX96 = 3543191142285914205922034323968n;
@@ -537,11 +578,7 @@ describe("SoftbandsPool", function () {
 
     // Open identical position in both pools
     const { tokenId: id1 } = await openPos(user1, L);
-    const currentTick = Number((await pool2.slot0()).tick);
-    const tickUpper = Math.floor(currentTick / TICK_SPACING) * TICK_SPACING;
-    const tickLower = tickUpper - TICK_SPACING;
-    const tx2 = await pool2.connect(user1).openPosition(tickLower, tickUpper, L);
-    const id2 = (await tx2.wait()).logs.find(l => l.fragment?.name === "PositionOpened").args.tokenId;
+    const { tokenId: id2 } = await openPos(user1, L, pool2);
 
     // Push oracle to $2150 → HF ≈ 1.075. Between the two thresholds.
     await oracle.setPrice(await collateral.getAddress(), toWei(2150));
