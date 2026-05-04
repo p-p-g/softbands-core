@@ -16,6 +16,8 @@ contract MockAavePool is IAavePool {
 
     mapping(address => uint256) public liquidityIndexStored;
     mapping(address => uint256) public variableBorrowIndexStored;
+    /// @dev Per-asset configuration bitmap. Bits 0-15 = LTV (bps).
+    mapping(address => uint256) public configurationData;
 
     function supply(address asset, uint256 amount, address, uint16) external override {
         IERC20Mock(asset).transferFrom(msg.sender, address(this), amount);
@@ -49,9 +51,18 @@ contract MockAavePool is IAavePool {
         return idx == 0 ? RAY : idx;
     }
 
+    function getConfiguration(address asset) external view override returns (uint256) {
+        return configurationData[asset];
+    }
+
     /// @notice Test-only setter to simulate interest growth.
     function setIndex(address asset, bool isBorrow, uint256 newIndex) external {
         if (isBorrow) variableBorrowIndexStored[asset] = newIndex;
         else          liquidityIndexStored[asset] = newIndex;
+    }
+
+    /// @notice Test-only setter for the asset's LTV cap (basis points).
+    function setLtv(address asset, uint16 ltvBps) external {
+        configurationData[asset] = uint256(ltvBps);
     }
 }

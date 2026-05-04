@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { BrowserProvider } from 'ethers';
-import { HARDHAT_CHAIN_ID } from '../utils/constants';
+import { SUPPORTED_CHAIN_IDS } from '../utils/constants';
 
 const WalletContext = createContext(null);
 
@@ -71,7 +71,7 @@ export function WalletProvider({ children }) {
     };
   }, [provider, disconnect]);
 
-  const isCorrectChain = Number(chainId) === HARDHAT_CHAIN_ID;
+  const isCorrectChain = SUPPORTED_CHAIN_IDS.includes(Number(chainId));
 
   const value = useMemo(
     () => ({ address, signer, provider, chainId, isCorrectChain, connect, disconnect }),

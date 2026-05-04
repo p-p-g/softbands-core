@@ -77,18 +77,22 @@ async function main() {
   const usdtDec = Number(await usdt.decimals());
   console.log(`WBTC decimals: ${wbtcDec}, USDT decimals: ${usdtDec}`);
 
-  // ── Mock Oracle (so we can change prices freely) ────────────
-  const MockOracle = await ethers.getContractFactory("MockOracle");
-  const oracle = await MockOracle.deploy();
-  await oracle.waitForDeployment();
-  console.log("Oracle:", await oracle.getAddress());
-
-  // ── Set initial prices (1e18 scale) ─────────────────────────
-  const WBTC_PRICE = ethers.parseEther("50000"); // $50,000
-  const USDT_PRICE = ethers.parseEther("1");     // $1
-  await oracle.setPrice(ARB.WBTC, WBTC_PRICE);
-  await oracle.setPrice(ARB.USDT, USDT_PRICE);
-  console.log(`Oracle: WBTC = $50000, USDT = $1`);
+  // ── Real TWAP Oracle (deployed on Arbitrum mainnet, reachable via fork) ─
+  const oracleCfg = JSON.parse(fs.readFileSync(
+    path.join(__dirname, "..", "deployedAddresses-arbitrum.json")
+  ));
+  const oracleAddr = oracleCfg.oracle;
+  const code = await ethers.provider.getCode(oracleAddr);
+  if (code === "0x") {
+    throw new Error(
+      `No bytecode at ${oracleAddr}. Restart anvil to fork from a more recent block — ` +
+      `the oracle deploy may post-date the current fork block.`
+    );
+  }
+  const oracle = await ethers.getContractAt("UniswapV3TWAPOracle", oracleAddr);
+  const wbtcPrice = await oracle.getPrice(ARB.WBTC);
+  console.log(`Oracle: ${oracleAddr}`);
+  console.log(`        WBTC ≈ $${(Number(wbtcPrice) / 1e18).toLocaleString(undefined, { maximumFractionDigits: 2 })} (live TWAP)`);
 
   // ── Deploy SoftbandsPool ────────────────────────────────────
   const TICK_SPACING = 50;
@@ -96,18 +100,22 @@ async function main() {
   const CONVEXITY_K = ethers.parseEther("10");
   const DISCOUNT_MAX = ethers.parseEther("0.05");
   const LIQ_THRESHOLD = ethers.parseEther("1.05");
+  // Pool reads Aave's per-asset LTV cap dynamically; buffer is the headroom we keep below it.
+  // 300 bps = 3% margin (so e.g. WBTC's 73% cap → effective 70%). Auto-adjusts if Aave updates.
+  const SAFE_LTV_BUFFER_BPS = 300;
 
   const SoftbandsPool = await ethers.getContractFactory("SoftbandsPool");
   const pool = await SoftbandsPool.deploy(
     ARB.WBTC,
     ARB.USDT,
     TICK_SPACING,
-    await oracle.getAddress(),
+    oracleAddr,
     ARB.AAVE_POOL,
     GAP_THRESHOLD,
     CONVEXITY_K,
     DISCOUNT_MAX,
-    LIQ_THRESHOLD
+    LIQ_THRESHOLD,
+    SAFE_LTV_BUFFER_BPS
   );
   await pool.waitForDeployment();
   const poolAddr = await pool.getAddress();
@@ -116,16 +124,8 @@ async function main() {
   const positionNFT = await pool.positionNFT();
   console.log("PositionNFT:", positionNFT);
 
-  // ── Compute initial sqrtPriceX96 ────────────────────────────
-  // sqrtPriceX96 = sqrt(token1Raw / token0Raw) * 2^96
-  // token0 = WBTC (collateral), token1 = USDT (debt)
-  // ratio at oracle prices, decimal-aware:
-  //   priceX192 = (colPrice * 10^debtDec / debtPrice * 10^colDec) * 2^192
-  const num = WBTC_PRICE * (10n ** BigInt(usdtDec));
-  const den = USDT_PRICE * (10n ** BigInt(wbtcDec));
-  const priceX192 = (num * (1n << 192n)) / den;
-  const sqrtPriceX96 = isqrt(priceX192);
-
+  // ── Initialize with the oracle's TWAP sqrt — coherent starting state ─
+  const sqrtPriceX96 = await oracle.getSqrtPriceX96();
   await pool.initialize(sqrtPriceX96);
   console.log("Initialized sqrtPriceX96:", sqrtPriceX96.toString());
 
@@ -139,12 +139,12 @@ async function main() {
 
   console.log("\nFunding accounts via impersonation...");
 
-  // Borrower: 5 WBTC + 100 USDT buffer (to cover Aave interest accrual on close)
+  // Borrower: 1 WBTC + 100 USDT buffer (to cover Aave interest accrual on close)
   await impersonateAndTransfer(
     ARB.WBTC, ARB.WBTC_WHALE, [borrower.address],
-    5n * (10n ** BigInt(wbtcDec))
+    1n * (10n ** BigInt(wbtcDec))
   );
-  console.log(`  ✓ Borrower ${borrower.address} got 5 WBTC`);
+  console.log(`  ✓ Borrower ${borrower.address} got 1 WBTC`);
 
   await impersonateAndTransfer(
     ARB.USDT, ARB.USDT_WHALE, [borrower.address],
@@ -172,23 +172,27 @@ async function main() {
   console.log("═════════════════════════════════════════════");
   console.log(` Deployer #0: ${allSigners[0].address}`);
   console.log(`   key: ${HARDHAT_KEYS[0]}`);
-  console.log(` Borrower #1: ${borrower.address}  (5 WBTC)`);
+  console.log(` Borrower #1: ${borrower.address}  (1 WBTC)`);
   console.log(`   key: ${HARDHAT_KEYS[1]}`);
   console.log(` Solver   #2: ${solver.address}  (1,000,000 USDT)`);
   console.log(`   key: ${HARDHAT_KEYS[2]}`);
   console.log("═════════════════════════════════════════════");
 
   // ── Save addresses ──────────────────────────────────────────
+  // oracleIsMock=false: this fork wires the real Arbitrum-mainnet TWAP oracle.
+  // If you ever revert to MockOracle for fine-grained price control, flip this to true
+  // so the frontend shows the oracle-price admin panel.
   const addresses = {
     pool: poolAddr,
     positionNFT,
     collateral: ARB.WBTC,
     debt: ARB.USDT,
-    oracle: await oracle.getAddress(),
+    oracle: oracleAddr,
     aave: ARB.AAVE_POOL,
     tickSpacing: TICK_SPACING,
     collateralDecimals: wbtcDec,
     debtDecimals: usdtDec,
+    oracleIsMock: false,
   };
 
   const outputPath = path.join(__dirname, "..", "frontend", "src", "utils", "deployedAddresses.json");

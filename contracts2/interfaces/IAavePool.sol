@@ -11,4 +11,6 @@ interface IAavePool {
     function getReserveNormalizedVariableDebt(address asset) external view returns (uint256);
     /// @notice Current liquidity (supply) index, RAY-scaled (1e27); grows at the supply rate.
     function getReserveNormalizedIncome(address asset) external view returns (uint256);
+    /// @notice Reserve configuration bitmap. Bits 0-15 = LTV (basis points).
+    function getConfiguration(address asset) external view returns (uint256);
 }

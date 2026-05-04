@@ -26,6 +26,10 @@ describe("SoftbandsPool", function () {
   const CONVEXITY_K = toWei(10);       // quadratic multiplier
   const DISCOUNT_MAX = toWei(0.05);    // 5% cap
   const LIQ_THRESHOLD = toWei(1.05);   // hard-liquidation health-factor threshold
+  const SAFE_LTV_BUFFER_BPS = 0;       // existing tests run with 0 buffer; mock LTV is set to 100%
+                                       //   in beforeEach so the LTV check is a no-op. The two new
+                                       //   LTV tests below use a tighter buffer + mock to exercise
+                                       //   the dynamic-from-Aave path.
 
   // Solver buys aggressively: max collateral, lowest possible sqrt price (MIN_SQRT_RATIO + 1)
   const MIN_SQRT = 4295128739n;
@@ -47,6 +51,9 @@ describe("SoftbandsPool", function () {
     aave = (await MockAavePoolFactory.deploy()) as unknown as MockAavePool;
     // Pre-fund Aave with extra collateral for testing (covers losses from fills)
     await collateral.mint(await aave.getAddress(), toWei(100));
+    // Set collateral LTV cap to 100% — combined with SAFE_LTV_BUFFER_BPS=0 the LTV check is a no-op.
+    //   The two LTV-specific tests below override this with realistic values.
+    await aave.setLtv(await collateral.getAddress(), 10000);
 
     const SoftbandsPoolFactory = await ethers.getContractFactory("SoftbandsPool");
     pool = (await SoftbandsPoolFactory.deploy(
@@ -58,7 +65,8 @@ describe("SoftbandsPool", function () {
       GAP_THRESHOLD,
       CONVEXITY_K,
       DISCOUNT_MAX,
-      LIQ_THRESHOLD
+      LIQ_THRESHOLD,
+      SAFE_LTV_BUFFER_BPS
     )) as unknown as SoftbandsPool;
 
     await oracle.setPrice(await collateral.getAddress(), toWei(2000));
@@ -294,6 +302,8 @@ describe("SoftbandsPool", function () {
     // pre-fund Aave with both tokens so it can supply borrows / withdraws
     await eth.mint(await aave2.getAddress(), ethers.parseUnits("100", 18));
     await usdc.mint(await aave2.getAddress(), ethers.parseUnits("1000000", 6));
+    // LTV check no-op: cap at 100% combined with buffer=0 lets V3-boundary positions through.
+    await aave2.setLtv(await eth.getAddress(), 10000);
 
     const SoftbandsPoolFactory = await ethers.getContractFactory("SoftbandsPool");
     const pool2 = (await SoftbandsPoolFactory.deploy(
@@ -305,7 +315,8 @@ describe("SoftbandsPool", function () {
       GAP_THRESHOLD,
       CONVEXITY_K,
       DISCOUNT_MAX,
-      LIQ_THRESHOLD
+      LIQ_THRESHOLD,
+      SAFE_LTV_BUFFER_BPS
     )) as unknown as SoftbandsPool;
 
     // Oracle prices in 1e18 scale (decimal-agnostic)
@@ -567,7 +578,8 @@ describe("SoftbandsPool", function () {
       GAP_THRESHOLD,
       CONVEXITY_K,
       DISCOUNT_MAX,
-      toWei(1.10)
+      toWei(1.10),
+      SAFE_LTV_BUFFER_BPS
     )) as unknown as SoftbandsPool;
 
     // Initialize and approve for the new pool
@@ -588,5 +600,75 @@ describe("SoftbandsPool", function () {
 
     await expect(pool.connect(solver).liquidate(id1)).to.be.revertedWith("Healthy");
     await pool2.connect(solver).liquidate(id2); // succeeds
+  });
+
+  // Helper: deploy a fresh mock + pool with a configurable Aave LTV and pool buffer.
+  //   Mirrors the WETH-on-Aave config (80%) with a tiny 0.1% buffer → effective cap = 79.9%.
+  async function deployLtvPool(mockLtvBps: number, bufferBps: number) {
+    const MockAavePoolFactory = await ethers.getContractFactory("MockAavePool");
+    const mockAave = (await MockAavePoolFactory.deploy()) as unknown as MockAavePool;
+    await collateral.mint(await mockAave.getAddress(), toWei(100));
+    await mockAave.setLtv(await collateral.getAddress(), mockLtvBps);
+
+    const SoftbandsPoolFactory = await ethers.getContractFactory("SoftbandsPool");
+    const ltvPool = (await SoftbandsPoolFactory.deploy(
+      await collateral.getAddress(),
+      await debt.getAddress(),
+      TICK_SPACING,
+      await oracle.getAddress(),
+      await mockAave.getAddress(),
+      GAP_THRESHOLD,
+      CONVEXITY_K,
+      DISCOUNT_MAX,
+      LIQ_THRESHOLD,
+      bufferBps
+    )) as unknown as SoftbandsPool;
+
+    const sqrtPriceX96 = 3543191142285914205922034323968n;
+    await ltvPool.initialize(sqrtPriceX96);
+    await collateral.connect(user1).approve(await ltvPool.getAddress(), toWei(1000));
+    return ltvPool;
+  }
+
+  it("LTV check: openPosition reverts when V3 boundary range would exceed effective LTV cap", async function () {
+    // Aave LTV = 80% (WETH-like), buffer = 0.1% → effective cap = 79.9%.
+    const ltvPool = await deployLtvPool(8000, 10);
+
+    const requestedL = 1000000000000000000n;
+    const currentTick = Number((await ltvPool.slot0()).tick);
+    const tickUpperBoundary = Math.floor(currentTick / TICK_SPACING) * TICK_SPACING;
+    const tickLowerBoundary = tickUpperBoundary - TICK_SPACING;
+
+    // Boundary position has LTV ≈ 100% > 79.9% → reverts.
+    await expect(
+      ltvPool.connect(user1).openPosition(tickLowerBoundary, tickUpperBoundary, requestedL)
+    ).to.be.revertedWith("LTVTooHigh");
+
+    // Same boundary position on the default pool (mock LTV=100%) opens fine.
+    await expect(openPos(user1, requestedL)).to.not.be.reverted;
+  });
+
+  it("LTV check: deeper-below-cursor tick range satisfies the effective cap", async function () {
+    // Same Aave-LTV=80%, buffer=0.1% → effective cap = 79.9%.
+    const ltvPool = await deployLtvPool(8000, 10);
+
+    const currentTick = Number((await ltvPool.slot0()).tick);
+    // Position ~3000 ticks below cursor: implied price ≈ 35% lower than oracle → LTV < 80%.
+    const tickUpper = Math.floor((currentTick - 3000) / TICK_SPACING) * TICK_SPACING;
+    const tickLower = tickUpper - TICK_SPACING;
+
+    const requestedL = 1000000000000000000n;
+    const tx = await ltvPool.connect(user1).openPosition(tickLower, tickUpper, requestedL);
+    const receipt = await tx.wait();
+    const ev = receipt!.logs.find((l: any) => l.fragment?.name === "PositionOpened") as any;
+    const tokenId = ev.args.tokenId;
+
+    // Verify the resulting position is within the effective 79.9% cap.
+    const state = await ltvPool.getPositionState(tokenId);
+    const colPrice = await oracle.getPrice(await collateral.getAddress());
+    const debtPrice = await oracle.getPrice(await debt.getAddress());
+    const colInDebt = (state.collateral * colPrice) / debtPrice;
+    // debt × 10000 ≤ colInDebt × 7990  ⇔  LTV ≤ 79.9%
+    expect(state.debt * 10000n).to.be.lte(colInDebt * 7990n);
   });
 });

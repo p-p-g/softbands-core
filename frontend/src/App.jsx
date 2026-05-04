@@ -33,7 +33,7 @@ function Dashboard() {
     return (
       <div className={styles.placeholder}>
         <h2>Wrong Network</h2>
-        <p>Please switch MetaMask to Hardhat localhost (chain ID 31337)</p>
+        <p>Switch MetaMask to Hardhat localhost (chain ID 31337) or Arbitrum One (chain ID 42161).</p>
       </div>
     );
   }

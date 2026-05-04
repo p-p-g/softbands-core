@@ -1,11 +1,12 @@
 {
-  "pool": "0xebc616C814A5A57aE17EAd122c4CA455730eFBf9",
-  "positionNFT": "0xe2EFC6363D2b60ec15143A67f0E6130A735dF659",
+  "pool": "0xD05e50284DE6E97eb0bb3BF32874A0005B1396F4",
+  "positionNFT": "0x07C3D8a720419a7048CeF12A1493e30424d6F5B9",
   "collateral": "0x2f2a2543B76A4166549F7aaB2e75Bef0aefC5B0f",
   "debt": "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9",
-  "oracle": "0xD05e50284DE6E97eb0bb3BF32874A0005B1396F4",
+  "oracle": "0x0549aaB1C5Ecb89854F4de3889177875Df2353c5",
   "aave": "0x794a61358D6845594F94dc1DB02A252b5b4814aD",
   "tickSpacing": 50,
   "collateralDecimals": 8,
-  "debtDecimals": 6
+  "debtDecimals": 6,
+  "oracleIsMock": false
 }

@@ -1,0 +1,13 @@
+{
+  "network": "chain-31337",
+  "chainId": 31337,
+  "oracle": "0xA7aeb0176680297E8004c2350fbef75E1C9646Cd",
+  "pool": "0x5969EFddE3cF5C0D9a88aE51E47d721096A97203",
+  "feeTier": 500,
+  "numeraire": "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9",
+  "collateralCandidate": "0x2f2a2543B76A4166549F7aaB2e75Bef0aefC5B0f",
+  "twapWindowSec": 600,
+  "deployedAt": "2026-05-03T14:50:13.654Z",
+  "deployer": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+  "txHash": "0x7884063d64074451358f74eb855fedbdad91813aac97aaadc9a2e0dff153ff89"
+}

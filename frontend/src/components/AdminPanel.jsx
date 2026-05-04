@@ -219,13 +219,19 @@ function AaveIndexSection({ onSuccess }) {
 }
 
 export default function AdminPanel({ onSuccess }) {
+  const { contracts } = useContracts();
+  // setPrice / setIndex only exist on the mock contracts. On a real deployment
+  // (live TWAP oracle, real Aave) those calls would revert — hide the sections
+  // entirely and keep only Fill/Liquidate which any user can perform.
+  const showMockTools = contracts?.addresses?.oracleIsMock === true;
+
   return (
     <div className={styles.panel}>
-      <h2 className={styles.title}>Admin Panel</h2>
-      <OraclePriceSection onSuccess={onSuccess} />
+      <h2 className={styles.title}>Tools</h2>
+      {showMockTools && <OraclePriceSection onSuccess={onSuccess} />}
       <FillSection onSuccess={onSuccess} />
       <LiquidateSection onSuccess={onSuccess} />
-      <AaveIndexSection onSuccess={onSuccess} />
+      {showMockTools && <AaveIndexSection onSuccess={onSuccess} />}
     </div>
   );
 }

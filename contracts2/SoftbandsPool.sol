@@ -86,6 +86,11 @@ contract SoftbandsPool {
     uint256 public convexityK;   // quadratic coefficient
     uint256 public discountMax;  // cap (e.g. 5e16 = 5%)
     uint256 public immutable liquidationThresholdX18; // hard-liquidation health-factor threshold (1e18 scale)
+    /// @notice Headroom kept under Aave's per-asset LTV cap (basis points).
+    ///   At each `openPosition`, the pool reads Aave's current LTV cap for the collateral asset
+    ///   via `getConfiguration` and subtracts this buffer; positions whose effective LTV would
+    ///   exceed the result revert with 'LTVTooHigh'. E.g. buffer=300 → stay 3% under Aave's cap.
+    uint16 public immutable safeLtvBufferBps;
 
     // ══════════════════════════════════════════
     // Events
@@ -120,8 +125,10 @@ contract SoftbandsPool {
         uint256 _gapThreshold,
         uint256 _convexityK,
         uint256 _discountMax,
-        uint256 _liquidationThresholdX18
+        uint256 _liquidationThresholdX18,
+        uint16 _safeLtvBufferBps
     ) {
+        require(_safeLtvBufferBps <= 10000, 'BUF');
         collateralToken = _collateralToken;
         debtToken = _debtToken;
         collateralDecimals = IERC20(_collateralToken).decimals();
@@ -133,6 +140,7 @@ contract SoftbandsPool {
         convexityK = _convexityK;
         discountMax = _discountMax;
         liquidationThresholdX18 = _liquidationThresholdX18;
+        safeLtvBufferBps = _safeLtvBufferBps;
         maxLiquidityPerTick = Tick.tickSpacingToMaxLiquidityPerTick(_tickSpacing);
         positionNFT = new PositionNFT(address(this));
     }
@@ -161,25 +169,25 @@ contract SoftbandsPool {
         require(tickLower % tickSpacing == 0 && tickUpper % tickSpacing == 0, 'TS');
         require(tickLower >= TickMath.MIN_TICK && tickUpper <= TickMath.MAX_TICK, 'TLM');
 
+        Slot0 memory _slot0 = slot0;
+
+        // Compute V3 amounts at requested liquidity (read-only — no state changes yet)
+        uint160 sqrtA = TickMath.getSqrtRatioAtTick(tickLower);
+        uint160 sqrtB = TickMath.getSqrtRatioAtTick(tickUpper);
+        collateralRequired = _computeCollateralAmount(
+            tickLower, tickUpper, amount, _slot0.sqrtPriceX96, _slot0.tick
+        );
+        debtBorrowed = SqrtPriceMath.getAmount1Delta(sqrtA, sqrtB, amount, true);
+
+        _requireLtvWithinCap(collateralRequired, debtBorrowed);
+
         tokenId = positionNFT.mint(msg.sender);
 
-        Slot0 memory _slot0 = slot0;
         uint256 lossGrowthInsideX128 = ticks.getLossGrowthInside(
             tickLower, tickUpper, _slot0.tick, lossGrowthGlobalX128
         );
 
         _updateTicks(tickLower, tickUpper, int128(amount), _slot0);
-
-        collateralRequired = _computeCollateralAmount(
-            tickLower, tickUpper, amount, _slot0.sqrtPriceX96, _slot0.tick
-        );
-
-        // Debt to borrow = V3 amount1 across full position range
-        // (= amount of debt that will be repaid as cursor traverses the position)
-        uint160 sqrtA = TickMath.getSqrtRatioAtTick(tickLower);
-        uint160 sqrtB = TickMath.getSqrtRatioAtTick(tickUpper);
-        // Round UP — must match _computeRemainingDebt rounding so user can repay exactly what they borrowed
-        debtBorrowed = SqrtPriceMath.getAmount1Delta(sqrtA, sqrtB, amount, true);
 
         positions[tokenId] = PositionInfo({
             tickLower: tickLower,
@@ -676,6 +684,20 @@ contract SoftbandsPool {
             debtPrice * (10 ** collateralDecimals),
             colPrice * (10 ** debtDecimals)
         );
+    }
+
+    /// @notice Aave's current per-asset LTV cap minus our safety buffer (in bps).
+    function getEffectiveLtvCapBps() public view returns (uint256) {
+        uint256 aaveLtvBps = aavePool.getConfiguration(collateralToken) & 0xFFFF;
+        return aaveLtvBps > safeLtvBufferBps ? aaveLtvBps - safeLtvBufferBps : 0;
+    }
+
+    function _requireLtvWithinCap(uint256 collateralRequired, uint256 debtBorrowed) internal view {
+        if (collateralRequired == 0 || debtBorrowed == 0) return;
+        uint256 colPrice = oracle.getPrice(collateralToken);
+        uint256 debtPrice = oracle.getPrice(debtToken);
+        uint256 colInDebtUnits = _colToDebt(collateralRequired, colPrice, debtPrice);
+        require(debtBorrowed * 10000 <= colInDebtUnits * getEffectiveLtvCapBps(), 'LTVTooHigh');
     }
 
     function _sqrt(uint256 x) internal pure returns (uint256 z) {

@@ -1,4 +1,7 @@
 export const HARDHAT_CHAIN_ID = 31337;
+export const ARBITRUM_CHAIN_ID = 42161;
+// Chains the frontend accepts: local hardhat fork (31337) or Arbitrum One (42161 — real deployment).
+export const SUPPORTED_CHAIN_IDS = [HARDHAT_CHAIN_ID, ARBITRUM_CHAIN_ID];
 export const GAS_OVERRIDE = {};
 
 // Tick math bounds (Uniswap V3 style)
