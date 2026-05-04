@@ -37,10 +37,11 @@ export function ContractProvider({ children }) {
           ? Promise.resolve(deployedAddresses.debtDecimals)
           : debt.decimals();
 
-        const [tickSpacing, collateralDecimals, debtDecimals] = await Promise.all([
+        const [tickSpacing, collateralDecimals, debtDecimals, lockedLtvBps] = await Promise.all([
           pool.tickSpacing(),
           colDecPromise,
           debtDecPromise,
+          pool.getEffectiveLtvCapBps(),
         ]);
 
         setContracts({
@@ -54,6 +55,7 @@ export function ContractProvider({ children }) {
           tickSpacing: Number(tickSpacing),
           collateralDecimals: Number(collateralDecimals),
           debtDecimals: Number(debtDecimals),
+          lockedLtvBps: Number(lockedLtvBps),
         });
       } catch (err) {
         console.error('Contract init error:', err);

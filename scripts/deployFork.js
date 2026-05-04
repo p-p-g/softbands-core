@@ -77,22 +77,42 @@ async function main() {
   const usdtDec = Number(await usdt.decimals());
   console.log(`WBTC decimals: ${wbtcDec}, USDT decimals: ${usdtDec}`);
 
-  // ── Real TWAP Oracle (deployed on Arbitrum mainnet, reachable via fork) ─
+  // ── Oracle: real TWAP by default; MockOracle when MOCK_ORACLE=1 ─
+  // MockOracle exposes setPrice(token, priceX18) so the frontend admin panel can move prices.
+  // Initial mock prices are seeded from the live TWAP so cursor sqrt initializes coherently.
   const oracleCfg = JSON.parse(fs.readFileSync(
     path.join(__dirname, "..", "deployedAddresses-arbitrum.json")
   ));
-  const oracleAddr = oracleCfg.oracle;
-  const code = await ethers.provider.getCode(oracleAddr);
-  if (code === "0x") {
+  const realOracleAddr = oracleCfg.oracle;
+  const realCode = await ethers.provider.getCode(realOracleAddr);
+  if (realCode === "0x") {
     throw new Error(
-      `No bytecode at ${oracleAddr}. Restart anvil to fork from a more recent block — ` +
+      `No bytecode at ${realOracleAddr}. Restart anvil to fork from a more recent block — ` +
       `the oracle deploy may post-date the current fork block.`
     );
   }
-  const oracle = await ethers.getContractAt("UniswapV3TWAPOracle", oracleAddr);
-  const wbtcPrice = await oracle.getPrice(ARB.WBTC);
-  console.log(`Oracle: ${oracleAddr}`);
-  console.log(`        WBTC ≈ $${(Number(wbtcPrice) / 1e18).toLocaleString(undefined, { maximumFractionDigits: 2 })} (live TWAP)`);
+  const realOracle = await ethers.getContractAt("UniswapV3TWAPOracle", realOracleAddr);
+  const livePrice = await realOracle.getPrice(ARB.WBTC);
+  const liveSqrt = await realOracle.getSqrtPriceX96();
+
+  const useMock = process.env.MOCK_ORACLE === "1";
+  let oracle, oracleAddr;
+  if (useMock) {
+    const MockOracleFactory = await ethers.getContractFactory("MockOracle");
+    const mock = await MockOracleFactory.deploy();
+    await mock.waitForDeployment();
+    oracleAddr = await mock.getAddress();
+    await (await mock.setPrice(ARB.WBTC, livePrice)).wait();
+    await (await mock.setPrice(ARB.USDT, ethers.parseEther("1"))).wait();
+    oracle = mock;
+    console.log(`Oracle: ${oracleAddr} (MockOracle — admin can setPrice)`);
+    console.log(`        WBTC seeded ≈ $${(Number(livePrice) / 1e18).toLocaleString(undefined, { maximumFractionDigits: 2 })}, USDT = $1`);
+  } else {
+    oracleAddr = realOracleAddr;
+    oracle = realOracle;
+    console.log(`Oracle: ${oracleAddr}`);
+    console.log(`        WBTC ≈ $${(Number(livePrice) / 1e18).toLocaleString(undefined, { maximumFractionDigits: 2 })} (live TWAP)`);
+  }
 
   // ── Deploy SoftbandsPool ────────────────────────────────────
   const TICK_SPACING = 50;
@@ -124,10 +144,10 @@ async function main() {
   const positionNFT = await pool.positionNFT();
   console.log("PositionNFT:", positionNFT);
 
-  // ── Initialize with the oracle's TWAP sqrt — coherent starting state ─
-  const sqrtPriceX96 = await oracle.getSqrtPriceX96();
-  await pool.initialize(sqrtPriceX96);
-  console.log("Initialized sqrtPriceX96:", sqrtPriceX96.toString());
+  // ── Initialize with the live TWAP sqrt — coherent starting state ─
+  // (Mock oracle has no sqrt accessor; use the real TWAP's sqrt either way.)
+  await pool.initialize(liveSqrt);
+  console.log("Initialized sqrtPriceX96:", liveSqrt.toString());
 
   // ── Fund role-specific accounts via whale impersonation ─────
   // Account 0 = deployer
@@ -192,7 +212,7 @@ async function main() {
     tickSpacing: TICK_SPACING,
     collateralDecimals: wbtcDec,
     debtDecimals: usdtDec,
-    oracleIsMock: false,
+    oracleIsMock: useMock,
   };
 
   const outputPath = path.join(__dirname, "..", "frontend", "src", "utils", "deployedAddresses.json");

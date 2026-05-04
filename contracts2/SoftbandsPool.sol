@@ -87,10 +87,15 @@ contract SoftbandsPool {
     uint256 public discountMax;  // cap (e.g. 5e16 = 5%)
     uint256 public immutable liquidationThresholdX18; // hard-liquidation health-factor threshold (1e18 scale)
     /// @notice Headroom kept under Aave's per-asset LTV cap (basis points).
-    ///   At each `openPosition`, the pool reads Aave's current LTV cap for the collateral asset
-    ///   via `getConfiguration` and subtracts this buffer; positions whose effective LTV would
-    ///   exceed the result revert with 'LTVTooHigh'. E.g. buffer=300 → stay 3% under Aave's cap.
+    ///   E.g. buffer=300 → stay 3% under Aave's cap. lockedLtvBps = aaveLtv − buffer (snapshot at deploy).
     uint16 public immutable safeLtvBufferBps;
+    /// @notice Snapshot of Aave's per-asset LTV cap minus our buffer, captured at construction.
+    ///   Every position's collateral is scaled by 1/lockedLtv so the pool's Aave LTV stays at
+    ///   this value (or lower for tick ranges deeper below the cursor).
+    uint16 public immutable lockedLtvBps;
+    /// @notice (10000 / lockedLtvBps) × 2^96. Used to scale collateral amounts up by 1/lockedLtv.
+    ///   For lockedLtv=10000 (=100%), this equals 2^96 → scaling is identity.
+    uint160 public immutable invLtvX96;
 
     // ══════════════════════════════════════════
     // Events
@@ -141,6 +146,12 @@ contract SoftbandsPool {
         discountMax = _discountMax;
         liquidationThresholdX18 = _liquidationThresholdX18;
         safeLtvBufferBps = _safeLtvBufferBps;
+        // Snapshot Aave's LTV cap for the collateral asset; lock the protocol's effective cap.
+        uint256 aaveLtv = IAavePool(_aavePool).getConfiguration(_collateralToken) & 0xFFFF;
+        require(aaveLtv > _safeLtvBufferBps, 'LTV');
+        lockedLtvBps = uint16(aaveLtv - _safeLtvBufferBps);
+        // invLtvX96 = (10000 / lockedLtvBps) × 2^96. For lockedLtvBps == 10000 → invLtvX96 == 2^96 (identity).
+        invLtvX96 = uint160(FullMath.mulDiv(10000, uint256(1) << 96, lockedLtvBps));
         maxLiquidityPerTick = Tick.tickSpacingToMaxLiquidityPerTick(_tickSpacing);
         positionNFT = new PositionNFT(address(this));
     }
@@ -178,8 +189,6 @@ contract SoftbandsPool {
             tickLower, tickUpper, amount, _slot0.sqrtPriceX96, _slot0.tick
         );
         debtBorrowed = SqrtPriceMath.getAmount1Delta(sqrtA, sqrtB, amount, true);
-
-        _requireLtvWithinCap(collateralRequired, debtBorrowed);
 
         tokenId = positionNFT.mint(msg.sender);
 
@@ -319,6 +328,8 @@ contract SoftbandsPool {
     // ══════════════════════════════════════════
 
     /// @notice Solver buys collateral at a discount when oracle price drops (cursor moves down)
+    /// @param maxCollateralOut Cap on collateral received, in actual ERC-20 units
+    ///   (= V3 amount0 / lockedLtv). Returned `collateralOut` is in the same units.
     function fill(uint256 maxCollateralOut, uint160 maxSqrtPriceX96)
         external lock returns (uint256 collateralOut, uint256 debtIn)
     {
@@ -326,6 +337,8 @@ contract SoftbandsPool {
     }
 
     /// @notice Solver sells collateral to pool when oracle price rises (cursor moves up)
+    /// @param maxDebtOut Cap on debt received, in V3-natural units (= actual; debt isn't scaled).
+    ///   Returned `collateralIn` is in actual ERC-20 col units (scaled).
     function fillUp(uint256 maxDebtOut, uint160 minSqrtPriceX96)
         external lock returns (uint256 debtOut, uint256 collateralIn)
     {
@@ -337,6 +350,9 @@ contract SoftbandsPool {
     ///   Returns (amountOut, amountIn) where:
     ///     down=true:  amountOut = collateral sold, amountIn = debt received
     ///     down=false: amountOut = debt sold,       amountIn = collateral received
+    ///   Unit invariant: every collateral amount that crosses a function boundary is in
+    ///   *scaled* ERC-20 units (= V3 / lockedLtv). Debt amounts are V3-natural everywhere.
+    ///   The single un-scale ↔ V3 conversion lives in `_computeStep`.
     function _fill(bool down, uint256 maxAmount, uint160 solverLimit)
         internal returns (uint256 amountOut, uint256 amountIn)
     {
@@ -436,11 +452,18 @@ contract SoftbandsPool {
     /// @dev Compute step amounts. Returns (stepOut, stepIdealIn, newNextSqrt, isPartial).
     ///   For down: out=collateral(amount0), in=debt(amount1)
     ///   For up:   out=debt(amount1),       in=collateral(amount0)
+    ///   Collateral side (out for down, in for up) is scaled by 1/lockedLtv at the end.
+    ///   `budget` arrives in caller's units: scaled when down (col-out side), V3 when up (debt-out).
     function _computeStep(
         uint160 currentSqrt, uint160 nextSqrt, uint128 liq, bool down, uint256 budget
-    ) internal pure returns (uint256 stepOut, uint256 stepIdealIn, uint160 newNextSqrt, bool isPartial) {
-        // stepOut: round DOWN (favors protocol — gives less to solver)
-        // stepIdealIn: round UP (favors protocol — recorded loss = idealIn - actualIn is at least true loss)
+    ) internal view returns (uint256 stepOut, uint256 stepIdealIn, uint160 newNextSqrt, bool isPartial) {
+        // Convert scaled→V3 on the col-out side: × lockedLtv = × lockedLtvBps/10000.
+        // Up direction's budget is debt = V3-natural already, so passes through.
+        uint256 budgetV3 = down
+            ? FullMath.mulDiv(budget, lockedLtvBps, 10000)
+            : budget;
+
+        // stepOut: round DOWN; stepIdealIn: round UP — protocol-favoring.
         stepOut = down
             ? SqrtPriceMath.getAmount0Delta(currentSqrt, nextSqrt, liq, false)
             : SqrtPriceMath.getAmount1Delta(currentSqrt, nextSqrt, liq, false);
@@ -448,16 +471,19 @@ contract SoftbandsPool {
             ? SqrtPriceMath.getAmount1Delta(currentSqrt, nextSqrt, liq, true)
             : SqrtPriceMath.getAmount0Delta(currentSqrt, nextSqrt, liq, true);
 
-        if (stepOut > budget) {
-            stepIdealIn = FullMath.mulDiv(stepIdealIn, budget, stepOut);
-            stepOut = budget;
-            // isPartial-step direction: for down, we add collateral (zeroForOne=true);
-            // for up, we add debt (zeroForOne=false) — reuses existing V3 helper
+        if (stepOut > budgetV3) {
+            stepIdealIn = FullMath.mulDiv(stepIdealIn, budgetV3, stepOut);
+            stepOut = budgetV3;
+            // V3 partial-fill recompute uses V3-natural amount.
             newNextSqrt = SqrtPriceMath.getNextSqrtPriceFromInput(
                 currentSqrt, liq, stepOut, down
             );
             isPartial = true;
         }
+
+        // Inflate collateral side: down → stepOut is col; up → stepIdealIn is col.
+        if (down) stepOut = _scaleCol(stepOut);
+        else      stepIdealIn = _scaleCol(stepIdealIn);
     }
 
     /// @dev fill (down): solver pays debt → pool repays Aave → pool withdraws collateral → solver
@@ -618,20 +644,23 @@ contract SoftbandsPool {
     function _computeCollateralAmount(
         int24 tickLower, int24 tickUpper, uint128 liq,
         uint160 sqrtPriceX96, int24 tick
-    ) internal pure returns (uint256) {
+    ) internal view returns (uint256) {
         uint160 sqrtRatioAX96 = TickMath.getSqrtRatioAtTick(tickLower);
         uint160 sqrtRatioBX96 = TickMath.getSqrtRatioAtTick(tickUpper);
 
+        uint256 v3Amount;
         if (tick >= tickUpper) {
-            // cursor above position → 100% collateral (not yet liquidated)
-            return SqrtPriceMath.getAmount0Delta(sqrtRatioAX96, sqrtRatioBX96, liq, true);
+            // cursor above position → 100% V3-curve collateral
+            v3Amount = SqrtPriceMath.getAmount0Delta(sqrtRatioAX96, sqrtRatioBX96, liq, true);
         } else if (tick >= tickLower) {
-            // cursor inside position → isPartial collateral remaining
-            return SqrtPriceMath.getAmount0Delta(sqrtRatioAX96, sqrtPriceX96, liq, true);
+            // cursor inside position → partial V3-curve collateral remaining
+            v3Amount = SqrtPriceMath.getAmount0Delta(sqrtRatioAX96, sqrtPriceX96, liq, true);
         } else {
-            // cursor below position → 0% collateral (fully liquidated)
+            // cursor below position → 0% (fully liquidated)
             return 0;
         }
+        // Inflate by 1/lockedLtv so position's USD-LTV ≤ lockedLtv at Aave.
+        return _scaleCol(v3Amount);
     }
 
     /// @dev Debt remaining on Aave for this position (= what user must repay at close)
@@ -686,18 +715,14 @@ contract SoftbandsPool {
         );
     }
 
-    /// @notice Aave's current per-asset LTV cap minus our safety buffer (in bps).
+    /// @notice Snapshot of Aave's per-asset LTV cap minus our safety buffer (in bps).
     function getEffectiveLtvCapBps() public view returns (uint256) {
-        uint256 aaveLtvBps = aavePool.getConfiguration(collateralToken) & 0xFFFF;
-        return aaveLtvBps > safeLtvBufferBps ? aaveLtvBps - safeLtvBufferBps : 0;
+        return lockedLtvBps;
     }
 
-    function _requireLtvWithinCap(uint256 collateralRequired, uint256 debtBorrowed) internal view {
-        if (collateralRequired == 0 || debtBorrowed == 0) return;
-        uint256 colPrice = oracle.getPrice(collateralToken);
-        uint256 debtPrice = oracle.getPrice(debtToken);
-        uint256 colInDebtUnits = _colToDebt(collateralRequired, colPrice, debtPrice);
-        require(debtBorrowed * 10000 <= colInDebtUnits * getEffectiveLtvCapBps(), 'LTVTooHigh');
+    /// @dev Inflate a collateral amount by 1/lockedLtv. Identity for lockedLtv == 100%.
+    function _scaleCol(uint256 amount) internal view returns (uint256) {
+        return FullMath.mulDiv(amount, invLtvX96, uint256(1) << 96);
     }
 
     function _sqrt(uint256 x) internal pure returns (uint256 z) {

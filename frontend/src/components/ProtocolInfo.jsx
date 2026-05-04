@@ -36,6 +36,10 @@ export default function ProtocolInfo({ state }) {
           <span className={styles.value}>{contracts.tickSpacing}</span>
         </div>
         <div className={styles.item}>
+          <span className={styles.label}>Locked LTV</span>
+          <span className={styles.value}>{(contracts.lockedLtvBps / 100).toFixed(2)}%</span>
+        </div>
+        <div className={styles.item}>
           <span className={styles.label}>Collateral Token</span>
           <span className={styles.value}>{shortAddr(contracts.addresses.collateral)}</span>
         </div>
