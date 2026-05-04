@@ -1,7 +1,6 @@
 import { useState } from 'react';
 import { useContracts } from '../context/ContractContext';
-import { safeApprove } from '../utils/contracts';
-import { GAS_OVERRIDE } from '../utils/constants';
+import { safeApprove, sendTx } from '../utils/contracts';
 import { fmtUnits } from '../utils/format';
 import { useTxState } from '../hooks/useTxState';
 import PositionSelect from './PositionSelect';
@@ -25,8 +24,7 @@ export default function ClosePositionForm({ positions, onSuccess }) {
       await safeApprove(contracts.debt, contracts.addresses.pool, debtToRepay * 10n);
 
       setPending('Closing position...');
-      const closeTx = await contracts.pool.closePosition(tokenId, GAS_OVERRIDE);
-      await closeTx.wait();
+      await sendTx(contracts.pool, 'closePosition', [tokenId]);
       setSuccess(`Position #${tokenId} closed`);
     });
 

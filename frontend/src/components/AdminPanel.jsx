@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
 import { parseEther, parseUnits } from 'ethers';
 import { useContracts } from '../context/ContractContext';
-import { GAS_OVERRIDE, MIN_SQRT_RATIO, MAX_SQRT_RATIO } from '../utils/constants';
-import { safeApprove } from '../utils/contracts';
+import { MIN_SQRT_RATIO, MAX_SQRT_RATIO } from '../utils/constants';
+import { safeApprove, sendTx } from '../utils/contracts';
 import { fmtEther, shortAddr } from '../utils/format';
 import { useTxState } from '../hooks/useTxState';
 import TxStatus from './TxStatus';
@@ -38,8 +38,7 @@ function OraclePriceSection({ onSuccess }) {
     if (!contracts || !newPrice) return;
     const ok = await execute(async (setPending) => {
       setPending('Setting oracle price...');
-      const tx = await contracts.oracle.setPrice(tokenAddress, parseEther(newPrice), GAS_OVERRIDE);
-      await tx.wait();
+      await sendTx(contracts.oracle, 'setPrice', [tokenAddress, parseEther(newPrice)]);
       setSuccess(`Price updated to $${newPrice}`);
     });
     if (ok) { setNewPrice(''); await fetchPrice(); onSuccess?.(); }
@@ -91,10 +90,11 @@ function FillSection({ onSuccess }) {
       await safeApprove(token, contracts.addresses.pool, approveAmount);
 
       setPending(`Running ${direction === 'down' ? 'fill' : 'fillUp'}...`);
-      const fillTx = direction === 'down'
-        ? await contracts.pool.fill(amt, MIN_SQRT_RATIO + 1n, GAS_OVERRIDE)
-        : await contracts.pool.fillUp(amt, MAX_SQRT_RATIO - 1n, GAS_OVERRIDE);
-      await fillTx.wait();
+      if (direction === 'down') {
+        await sendTx(contracts.pool, 'fill', [amt, MIN_SQRT_RATIO + 1n]);
+      } else {
+        await sendTx(contracts.pool, 'fillUp', [amt, MAX_SQRT_RATIO - 1n]);
+      }
       setSuccess(`${direction === 'down' ? 'fill' : 'fillUp'} executed`);
     });
     if (ok) onSuccess?.();
@@ -142,8 +142,7 @@ function LiquidateSection({ onSuccess }) {
       setPending('Approving debt for full repayment...');
       await safeApprove(contracts.debt, contracts.addresses.pool, debtToRepay * 10n);
       setPending('Liquidating position...');
-      const liqTx = await contracts.pool.liquidate(tokenId, GAS_OVERRIDE);
-      await liqTx.wait();
+      await sendTx(contracts.pool, 'liquidate', [tokenId]);
       setSuccess(`Position #${tokenId} liquidated`);
     });
     if (ok) { setTokenId(''); onSuccess?.(); }
@@ -186,8 +185,7 @@ function AaveIndexSection({ onSuccess }) {
       const next = (BigInt(current) * BigInt(factor)) / (10n ** 18n);
 
       setPending('Advancing Aave index...');
-      const tx = await contracts.aave.setIndex(tokenAddr, isBorrow, next, GAS_OVERRIDE);
-      await tx.wait();
+      await sendTx(contracts.aave, 'setIndex', [tokenAddr, isBorrow, next]);
       setSuccess(`Index ${side} on ${token} × ${multiplier}`);
     });
     if (ok) onSuccess?.();

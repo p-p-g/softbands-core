@@ -1,9 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import { parseUnits } from 'ethers';
 import { useContracts } from '../context/ContractContext';
-import { safeApprove } from '../utils/contracts';
+import { safeApprove, sendTx } from '../utils/contracts';
 import { useProtocolState } from '../hooks/useProtocolState';
-import { GAS_OVERRIDE } from '../utils/constants';
 import {
   defaultOpenRange,
   liquidityFromDebt,
@@ -66,13 +65,11 @@ export default function OpenPositionForm({ onSuccess }) {
       await safeApprove(contracts.collateral, contracts.addresses.pool, approveAmount);
 
       setPending('Opening position...');
-      const openTx = await contracts.pool.openPosition(
+      const receipt = await sendTx(contracts.pool, 'openPosition', [
         Number(tickLower),
         Number(tickUpper),
         preview.L,
-        GAS_OVERRIDE
-      );
-      const receipt = await openTx.wait();
+      ]);
 
       const event = receipt.logs.find((log) => {
         try {
