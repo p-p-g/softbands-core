@@ -42,9 +42,13 @@ export default function OpenPositionForm({ onSuccess }) {
       if (tu % spacing !== 0) return { error: `Tick upper must be a multiple of ${spacing}` };
       const L = liquidityFromDebt(debtRaw, tl, tu);
       if (L === 0n) return { error: 'Cannot compute liquidity for this range' };
+      // Position must be opened with cursor ≥ tickUpper (matches the on-chain require).
+      if (state.currentTick < tu) {
+        return { error: 'Pick a tick range below the current cursor.' };
+      }
       const actualDebt = debtFromLiquidity(L, tl, tu);
       const colV3 = collateralFromLiquidity(L, tl, tu, state.currentTick);
-      // Pool inflates collateral by 1/lockedLtv; mirror that here so preview matches what openPosition demands.
+      // Borrower's deposit is inflated by 1/lockedLtv so the position lands at lockedLtv on Aave.
       const collateral = (colV3 * 10000n) / BigInt(contracts.lockedLtvBps);
       const debtUsd = rawToUsdScaled(actualDebt, state.debtPrice, contracts.debtDecimals);
       const colUsd = rawToUsdScaled(collateral, state.colPrice, contracts.collateralDecimals);

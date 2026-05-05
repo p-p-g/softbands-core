@@ -90,11 +90,11 @@ contract SoftbandsPool {
     ///   E.g. buffer=300 → stay 3% under Aave's cap. lockedLtvBps = aaveLtv − buffer (snapshot at deploy).
     uint16 public immutable safeLtvBufferBps;
     /// @notice Snapshot of Aave's per-asset LTV cap minus our buffer, captured at construction.
-    ///   Every position's collateral is scaled by 1/lockedLtv so the pool's Aave LTV stays at
-    ///   this value (or lower for tick ranges deeper below the cursor).
+    ///   At open, collateralRequired = V3 col / lockedLtv so the position sits at lockedLtv USD-LTV
+    ///   on Aave (or lower for tick ranges deeper below the cursor). The auction itself is LTV-agnostic.
     uint16 public immutable lockedLtvBps;
-    /// @notice (10000 / lockedLtvBps) × 2^96. Used to scale collateral amounts up by 1/lockedLtv.
-    ///   For lockedLtv=10000 (=100%), this equals 2^96 → scaling is identity.
+    /// @notice (10000 / lockedLtvBps) × 2^96. Used to inflate V3-natural col by 1/lockedLtv at open.
+    ///   For lockedLtvBps == 10000 this is exactly 2^96 → scaling is identity.
     uint160 public immutable invLtvX96;
 
     // ══════════════════════════════════════════
@@ -150,7 +150,6 @@ contract SoftbandsPool {
         uint256 aaveLtv = IAavePool(_aavePool).getConfiguration(_collateralToken) & 0xFFFF;
         require(aaveLtv > _safeLtvBufferBps, 'LTV');
         lockedLtvBps = uint16(aaveLtv - _safeLtvBufferBps);
-        // invLtvX96 = (10000 / lockedLtvBps) × 2^96. For lockedLtvBps == 10000 → invLtvX96 == 2^96 (identity).
         invLtvX96 = uint160(FullMath.mulDiv(10000, uint256(1) << 96, lockedLtvBps));
         maxLiquidityPerTick = Tick.tickSpacingToMaxLiquidityPerTick(_tickSpacing);
         positionNFT = new PositionNFT(address(this));
@@ -181,14 +180,18 @@ contract SoftbandsPool {
         require(tickLower >= TickMath.MIN_TICK && tickUpper <= TickMath.MAX_TICK, 'TLM');
 
         Slot0 memory _slot0 = slot0;
+        // Position must open in the "all-debt" V3 phase (cursor at or above tickUpper).
+        // This makes V3-col-at-open recoverable from (sqrtA, sqrtB, liquidity) at close time
+        // without storing extra state.
+        require(_slot0.tick >= tickUpper, 'TUC');
 
-        // Compute V3 amounts at requested liquidity (read-only — no state changes yet)
+        // V3 amounts at requested liquidity (read-only). Cursor is above tickUpper, so col is full-range.
         uint160 sqrtA = TickMath.getSqrtRatioAtTick(tickLower);
         uint160 sqrtB = TickMath.getSqrtRatioAtTick(tickUpper);
-        collateralRequired = _computeCollateralAmount(
-            tickLower, tickUpper, amount, _slot0.sqrtPriceX96, _slot0.tick
-        );
+        uint256 v3Col = SqrtPriceMath.getAmount0Delta(sqrtA, sqrtB, amount, true);
         debtBorrowed = SqrtPriceMath.getAmount1Delta(sqrtA, sqrtB, amount, true);
+        // Borrower deposits the inflated amount so the pool's Aave USD-LTV stays at lockedLtv.
+        collateralRequired = _scaleCol(v3Col);
 
         tokenId = positionNFT.mint(msg.sender);
 
@@ -269,10 +272,16 @@ contract SoftbandsPool {
         // remove liquidity from ticks
         _updateTicks(pos.tickLower, pos.tickUpper, -int128(amount), _slot0);
 
-        // collateral = nominal × supply-index growth, minus loss only on regular close
-        uint256 nominalCol = _computeCollateralAmount(
+        // Pool's Aave aTokens for this position = inflated_at_open − cumulative V3-col removed by fills.
+        // V3-col-at-open is recoverable because openPosition required tick ≥ tickUpper (full-range col).
+        // Cumulative removed = v3ColAtOpen − v3ColRemaining (V3 invariants tie col to cursor position).
+        uint160 sqrtA = TickMath.getSqrtRatioAtTick(pos.tickLower);
+        uint160 sqrtB = TickMath.getSqrtRatioAtTick(pos.tickUpper);
+        uint256 v3ColAtOpen = SqrtPriceMath.getAmount0Delta(sqrtA, sqrtB, amount, true);
+        uint256 v3ColRemaining = _computeCollateralAmount(
             pos.tickLower, pos.tickUpper, amount, _slot0.sqrtPriceX96, _slot0.tick
         );
+        uint256 nominalCol = _scaleCol(v3ColAtOpen) - v3ColAtOpen + v3ColRemaining;
         uint256 fullCollateral = FullMath.mulDiv(
             nominalCol,
             aavePool.getReserveNormalizedIncome(collateralToken),
@@ -450,19 +459,12 @@ contract SoftbandsPool {
     }
 
     /// @dev Compute step amounts. Returns (stepOut, stepIdealIn, newNextSqrt, isPartial).
-    ///   For down: out=collateral(amount0), in=debt(amount1)
-    ///   For up:   out=debt(amount1),       in=collateral(amount0)
-    ///   Collateral side (out for down, in for up) is scaled by 1/lockedLtv at the end.
-    ///   `budget` arrives in caller's units: scaled when down (col-out side), V3 when up (debt-out).
+    ///   For down: out=collateral(amount0), in=debt(amount1).
+    ///   For up:   out=debt(amount1),       in=collateral(amount0).
+    ///   All amounts are V3-natural — the fill path does not reference lockedLtv.
     function _computeStep(
         uint160 currentSqrt, uint160 nextSqrt, uint128 liq, bool down, uint256 budget
-    ) internal view returns (uint256 stepOut, uint256 stepIdealIn, uint160 newNextSqrt, bool isPartial) {
-        // Convert scaled→V3 on the col-out side: × lockedLtv = × lockedLtvBps/10000.
-        // Up direction's budget is debt = V3-natural already, so passes through.
-        uint256 budgetV3 = down
-            ? FullMath.mulDiv(budget, lockedLtvBps, 10000)
-            : budget;
-
+    ) internal pure returns (uint256 stepOut, uint256 stepIdealIn, uint160 newNextSqrt, bool isPartial) {
         // stepOut: round DOWN; stepIdealIn: round UP — protocol-favoring.
         stepOut = down
             ? SqrtPriceMath.getAmount0Delta(currentSqrt, nextSqrt, liq, false)
@@ -471,19 +473,14 @@ contract SoftbandsPool {
             ? SqrtPriceMath.getAmount1Delta(currentSqrt, nextSqrt, liq, true)
             : SqrtPriceMath.getAmount0Delta(currentSqrt, nextSqrt, liq, true);
 
-        if (stepOut > budgetV3) {
-            stepIdealIn = FullMath.mulDiv(stepIdealIn, budgetV3, stepOut);
-            stepOut = budgetV3;
-            // V3 partial-fill recompute uses V3-natural amount.
+        if (stepOut > budget) {
+            stepIdealIn = FullMath.mulDiv(stepIdealIn, budget, stepOut);
+            stepOut = budget;
             newNextSqrt = SqrtPriceMath.getNextSqrtPriceFromInput(
                 currentSqrt, liq, stepOut, down
             );
             isPartial = true;
         }
-
-        // Inflate collateral side: down → stepOut is col; up → stepIdealIn is col.
-        if (down) stepOut = _scaleCol(stepOut);
-        else      stepIdealIn = _scaleCol(stepIdealIn);
     }
 
     /// @dev fill (down): solver pays debt → pool repays Aave → pool withdraws collateral → solver
@@ -563,9 +560,16 @@ contract SoftbandsPool {
 
         Slot0 memory _slot0 = slot0;
 
-        state.collateral = _computeCollateralAmount(
+        // What the borrower can claim back: pool's Aave aTokens for this position
+        //   = inflated_at_open − cumulative V3-col taken via fills
+        //   = (1/lockedLtv − 1) × v3ColAtOpen + v3ColRemaining
+        uint160 sqrtA = TickMath.getSqrtRatioAtTick(pos.tickLower);
+        uint160 sqrtB = TickMath.getSqrtRatioAtTick(pos.tickUpper);
+        uint256 v3ColAtOpen = SqrtPriceMath.getAmount0Delta(sqrtA, sqrtB, pos.liquidity, true);
+        uint256 v3ColRemaining = _computeCollateralAmount(
             pos.tickLower, pos.tickUpper, pos.liquidity, _slot0.sqrtPriceX96, _slot0.tick
         );
+        state.collateral = _scaleCol(v3ColAtOpen) - v3ColAtOpen + v3ColRemaining;
         state.debt = _computeRemainingDebt(
             pos.tickLower, pos.tickUpper, pos.liquidity, _slot0.sqrtPriceX96, _slot0.tick
         );
@@ -644,23 +648,20 @@ contract SoftbandsPool {
     function _computeCollateralAmount(
         int24 tickLower, int24 tickUpper, uint128 liq,
         uint160 sqrtPriceX96, int24 tick
-    ) internal view returns (uint256) {
+    ) internal pure returns (uint256) {
         uint160 sqrtRatioAX96 = TickMath.getSqrtRatioAtTick(tickLower);
         uint160 sqrtRatioBX96 = TickMath.getSqrtRatioAtTick(tickUpper);
 
-        uint256 v3Amount;
         if (tick >= tickUpper) {
             // cursor above position → 100% V3-curve collateral
-            v3Amount = SqrtPriceMath.getAmount0Delta(sqrtRatioAX96, sqrtRatioBX96, liq, true);
+            return SqrtPriceMath.getAmount0Delta(sqrtRatioAX96, sqrtRatioBX96, liq, true);
         } else if (tick >= tickLower) {
             // cursor inside position → partial V3-curve collateral remaining
-            v3Amount = SqrtPriceMath.getAmount0Delta(sqrtRatioAX96, sqrtPriceX96, liq, true);
+            return SqrtPriceMath.getAmount0Delta(sqrtRatioAX96, sqrtPriceX96, liq, true);
         } else {
             // cursor below position → 0% (fully liquidated)
             return 0;
         }
-        // Inflate by 1/lockedLtv so position's USD-LTV ≤ lockedLtv at Aave.
-        return _scaleCol(v3Amount);
     }
 
     /// @dev Debt remaining on Aave for this position (= what user must repay at close)
@@ -720,9 +721,11 @@ contract SoftbandsPool {
         return lockedLtvBps;
     }
 
-    /// @dev Inflate a collateral amount by 1/lockedLtv. Identity for lockedLtv == 100%.
-    function _scaleCol(uint256 amount) internal view returns (uint256) {
-        return FullMath.mulDiv(amount, invLtvX96, uint256(1) << 96);
+    /// @dev Inflate a V3-natural col amount by 1/lockedLtv. For lockedLtvBps == 10000 this is identity.
+    ///   Used at `openPosition` so the borrower's deposit gives the pool's Aave book a USD-LTV ≤ lockedLtv.
+    ///   The auction (`_computeStep`) is LTV-agnostic and operates on V3-natural amounts only.
+    function _scaleCol(uint256 v3Amount) internal view returns (uint256) {
+        return FullMath.mulDiv(v3Amount, invLtvX96, uint256(1) << 96);
     }
 
     function _sqrt(uint256 x) internal pure returns (uint256 z) {
