@@ -21,9 +21,9 @@ const ARB = {
   AAVE_POOL: "0x794a61358D6845594F94dc1DB02A252b5b4814aD",   // Aave V3 Pool
 };
 
-// ── Protocol params (match test defaults) ───────────────────
-const TICK_SPACING = 50;
-const GAP_THRESHOLD = ethers.parseEther("0.005");   // 0.5%
+// ── Protocol params ─────────────────────────────────────────
+const TICK_SPACING = 5;
+const GAP_THRESHOLD = 0n;                           // any non-zero gap triggers a fill
 const CONVEXITY_K = ethers.parseEther("10");         // quadratic multiplier
 const DISCOUNT_MAX = ethers.parseEther("0.05");      // 5% cap
 const LIQ_THRESHOLD = ethers.parseEther("1.05");     // 1.05× hard-liquidation HF threshold

@@ -219,7 +219,6 @@ contract SoftbandsPool {
         }
 
         if (debtBorrowed > 0) {
-            // pool borrows from Aave on its own behalf, then forwards to user
             aavePool.borrow(debtToken, debtBorrowed, 2, 0, address(this));
             require(IERC20(debtToken).transfer(msg.sender, debtBorrowed), 'TF');
         }
@@ -269,12 +268,8 @@ contract SoftbandsPool {
             pos.borrowIndexAtOpen
         );
 
-        // remove liquidity from ticks
         _updateTicks(pos.tickLower, pos.tickUpper, -int128(amount), _slot0);
 
-        // Pool's Aave aTokens for this position = inflated_at_open − cumulative V3-col removed by fills.
-        // V3-col-at-open is recoverable because openPosition required tick ≥ tickUpper (full-range col).
-        // Cumulative removed = v3ColAtOpen − v3ColRemaining (V3 invariants tie col to cursor position).
         uint160 sqrtA = TickMath.getSqrtRatioAtTick(pos.tickLower);
         uint160 sqrtB = TickMath.getSqrtRatioAtTick(pos.tickUpper);
         uint256 v3ColAtOpen = SqrtPriceMath.getAmount0Delta(sqrtA, sqrtB, amount, true);
@@ -402,14 +397,8 @@ contract SoftbandsPool {
                 (uint256 stepOut, uint256 stepIdealIn, uint160 newNextSqrt, bool isPartial) =
                     _computeStep(currentSqrt, nextSqrt, currentLiquidity, down, maxAmount - amountOut);
 
-                // Discount applies to the V3 fair-curve amount (stepIdealIn), not to oracle.
-                // Per spec section 6.1: P_fill = P_hyp * (1 - discount(g)), so the solver
-                // pays stepIdealIn * fillFactor, where stepIdealIn = stepOut * geom_mean.
-                // The discount formula already encodes the gap to oracle via g, so applying
-                // it to oracle would double-count and over-compensate the solver.
                 uint256 stepActualIn = FullMath.mulDiv(stepIdealIn, fillFactor, 1e18);
 
-                // Skip Aave settle on zero-width steps (real Aave reverts on 0 amount)
                 if (stepOut > 0 && stepActualIn > 0) {
                     if (down) _settleDown(stepOut, stepActualIn);
                     else      _settleUp(stepActualIn, stepOut);
@@ -418,9 +407,6 @@ contract SoftbandsPool {
                 amountOut += stepOut;
                 amountIn += stepActualIn;
 
-                // loss = stepIdealIn - stepActualIn = stepIdealIn * discount, always >= 0
-                //   down: both in debt, no conversion
-                //   up:   both in collateral, convert to debt at oracle for accumulator
                 uint256 diff = stepIdealIn - stepActualIn;
                 if (diff > 0) {
                     uint256 lossInDebt = down
