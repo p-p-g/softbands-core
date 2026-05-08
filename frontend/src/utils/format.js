@@ -14,8 +14,7 @@ export function fmtUnits(value, decimals) {
   const str = formatUnits(value, decimals ?? 18);
   const num = parseFloat(str);
   if (num === 0) return '0';
-  if (Math.abs(num) < 0.0001) return num.toExponential(2);
-  return num.toLocaleString('en-US', { maximumFractionDigits: 6 });
+  return num.toLocaleString('en-US', { maximumFractionDigits: decimals ?? 6 });
 }
 
 // Convert a raw token amount → 1e18-scaled USD using a 1e18-scaled price

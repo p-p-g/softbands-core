@@ -288,6 +288,46 @@ describe("SoftbandsPool", function () {
     expect(actualLoss).to.be.closeTo(expectedLoss, tolerance);
   });
 
+  it("discount(g) — uncapped convex: small gap of 1% gives ~1.025%, NOT capped at discountMax (regression)", async function () {
+    // Bug we're guarding against: `_computeDiscount` previously did
+    //   d += FullMath.mulDiv(convexityK, excess * excess, 1e18)
+    // which left the convex term in 1e36 scale → overflow → discount instantly caps at discountMax
+    // for ANY gap > threshold. With the fix (excess² brought back to 1e18 first), small gaps yield
+    // small discounts, exactly as the spec §6.1 says: discount(g) = g + k·max(0, g-threshold)².
+    //
+    // Setup: default pool (lockedLtv = 100%), boundary position. Drop oracle 1% so gap ≈ 1%
+    // and predicted discount = 0.01 + 10 × (0.01 − 0.005)² = 0.01025 (= 1.025%, far below cap).
+    const L = toWei(1);
+    const { tokenId, tickLower, tickUpper } = await openPos(user1, L);
+
+    await oracle.setPrice(await collateral.getAddress(), toWei(1980)); // 1% drop
+
+    // Predicted: discount = gap + k·(gap-threshold)²
+    const gap = 0.01;
+    const threshold = 0.005;
+    const k = 10;
+    const expectedDiscount = gap + k * Math.max(0, gap - threshold) ** 2; // 0.01025
+
+    // V3-natural debt for the boundary tick (full sweep — fill drains the 50-tick position).
+    const sqrtLow = Math.sqrt(1.0001 ** tickLower);
+    const sqrtHigh = Math.sqrt(1.0001 ** tickUpper);
+    const Lf = Number(L);
+    const idealDebtF = Lf * (sqrtHigh - sqrtLow);
+    const expectedLoss = BigInt(Math.round(idealDebtF * expectedDiscount));
+
+    await pool.connect(solver).fill(toWei(100), MIN_SQRT + 1n, { gasLimit: 30_000_000 });
+    const actualLoss = await pool.getPositionLoss(tokenId);
+
+    // 0.5% tolerance for JS sqrt precision.
+    const tolerance = expectedLoss / 200n;
+    expect(actualLoss).to.be.closeTo(expectedLoss, tolerance);
+
+    // Sanity guard: with the old bug, loss would have been ≈ stepIdealIn × 0.05 (= ~5×).
+    // Make sure we're nowhere near that.
+    const cappedLoss = BigInt(Math.round(idealDebtF * 0.05));
+    expect(actualLoss).to.be.lt(cappedLoss / 2n);
+  });
+
   it("Decimal-aware: 18-dec collateral / 6-dec debt produces correct cursor and accrues loss", async function () {
     // Fresh deployment with mixed decimals (ETH-like 18 / USDC-like 6)
     const MockERC20Factory = await ethers.getContractFactory("contracts2/mocks/MockERC20.sol:MockERC20");

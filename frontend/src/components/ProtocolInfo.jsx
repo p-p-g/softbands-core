@@ -20,23 +20,15 @@ export default function ProtocolInfo({ state }) {
           <span className={styles.value}>{fmtPriceFromSqrt(state.sqrtPriceX96)}</span>
         </div>
         <div className={styles.item}>
-          <span className={styles.label}>Active Liquidity</span>
-          <span className={styles.value}>{fmtEther(state.liquidity)}</span>
-        </div>
-        <div className={styles.item}>
-          <span className={styles.label}>Oracle: Collateral</span>
+          <span className={styles.label}>Collateral token price</span>
           <span className={styles.value}>${fmtEther(state.colPrice)}</span>
         </div>
         <div className={styles.item}>
-          <span className={styles.label}>Oracle: Debt</span>
+          <span className={styles.label}>Debt token price</span>
           <span className={styles.value}>${fmtEther(state.debtPrice)}</span>
         </div>
         <div className={styles.item}>
-          <span className={styles.label}>Tick Spacing</span>
-          <span className={styles.value}>{contracts.tickSpacing}</span>
-        </div>
-        <div className={styles.item}>
-          <span className={styles.label}>Locked LTV</span>
+          <span className={styles.label}>LTV</span>
           <span className={styles.value}>{(contracts.lockedLtvBps / 100).toFixed(2)}%</span>
         </div>
         <div className={styles.item}>

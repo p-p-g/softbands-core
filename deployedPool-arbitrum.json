@@ -1,8 +1,8 @@
 {
   "network": "arbitrum-one",
   "chainId": 42161,
-  "pool": "0xac362b22aD7eB2821bb44522211Cfd1faA5D4ff3",
-  "positionNFT": "0xd7396247606F95c22bF03926e695982D1892650E",
+  "pool": "0xbDEf7fc0167e6757B84100E1C0FaCa69ec6181c2",
+  "positionNFT": "0x24De9eC494c5b7301F13557E00b4fB45BA4e444B",
   "oracle": "0x0549aaB1C5Ecb89854F4de3889177875Df2353c5",
   "aavePool": "0x794a61358D6845594F94dc1DB02A252b5b4814aD",
   "collateral": "0x2f2a2543B76A4166549F7aaB2e75Bef0aefC5B0f",
@@ -15,9 +15,9 @@
   },
   "liquidationThresholdX18": "1050000000000000000",
   "safeLtvBufferBps": 300,
-  "initialSqrtPriceX96": "2250515312088441706782532283718",
-  "initialTick": 66935,
-  "deployedAt": "2026-05-05T11:50:23.834Z",
+  "initialSqrtPriceX96": "2251640794818523414881139842523",
+  "initialTick": 66945,
+  "deployedAt": "2026-05-07T13:12:32.178Z",
   "deployer": "0x0C2257A97b7b7db672A7859B13aa6a3De3052aEb",
-  "txHash": "0xe9b22f3add17b9352c770f47a02ccd438b982e8696c24a19514faead69f50d87"
+  "txHash": "0xc441ca6518d29d2c4616f18808a87f3a0c6167d2fb1f9912d638aff5ce5ae471"
 }

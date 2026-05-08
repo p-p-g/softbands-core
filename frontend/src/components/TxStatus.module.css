@@ -4,8 +4,16 @@
   font-size: 13px;
   margin-top: 12px;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 8px;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.toast > span {
+  min-width: 0;
+  flex: 1;
 }
 
 .pending {

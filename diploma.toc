@@ -1,0 +1,45 @@
+\babel@toc {russian}{}\relax 
+\contentsline {section}{Аннотация}{2}{Doc-Start}%
+\contentsline {section}{Abstract}{3}{Doc-Start}%
+\contentsline {section}{Введение}{5}{Doc-Start}%
+\contentsline {section}{\numberline {1}Актуальность темы}{6}{section.1}%
+\contentsline {subsection}{\numberline {1.1}Блокчейн и смарт-контракты как основа децентрализованных финансов}{6}{subsection.1.1}%
+\contentsline {subsection}{\numberline {1.2}Роль кредитных протоколов в экосистеме DeFi}{6}{subsection.1.2}%
+\contentsline {subsection}{\numberline {1.3}Проблема жёстких ликвидаций}{7}{subsection.1.3}%
+\contentsline {subsection}{\numberline {1.4}Концепция мягкой ликвидации как альтернативный подход}{8}{subsection.1.4}%
+\contentsline {section}{\numberline {2}Существующие решения и методы}{9}{section.2}%
+\contentsline {subsection}{\numberline {2.1}Aave: пулы ликвидности и жёсткая ликвидация}{10}{subsection.2.1}%
+\contentsline {subsubsection}{\numberline {2.1.1}Применение Aave в настоящей работе}{10}{subsubsection.2.1.1}%
+\contentsline {subsection}{\numberline {2.2}LLAMMA: алгоритм мягкой ликвидации Curve Finance}{11}{subsection.2.2}%
+\contentsline {subsection}{\numberline {2.3}Сравнительный анализ подходов к ликвидации}{12}{subsection.2.3}%
+\contentsline {section}{\numberline {3}Общее устройство протокола}{12}{section.3}%
+\contentsline {subsection}{\numberline {3.1}Тиковая структура}{13}{subsection.3.1}%
+\contentsline {subsubsection}{\numberline {3.1.1}Зачем распределять залог по ценовому диапазону}{13}{subsubsection.3.1.1}%
+\contentsline {subsubsection}{\numberline {3.1.2}Требования к реализации распределения}{14}{subsubsection.3.1.2}%
+\contentsline {subsubsection}{\numberline {3.1.3}Дискретизация цены: тики}{14}{subsubsection.3.1.3}%
+\contentsline {subsubsection}{\numberline {3.1.4}Выбор ширины тиков}{15}{subsubsection.3.1.4}%
+\contentsline {subsection}{\numberline {3.2}Размещение залога по тикам}{15}{subsection.3.2}%
+\contentsline {subsubsection}{\numberline {3.2.1}Залог как плотность на оси цены}{15}{subsubsection.3.2.1}%
+\contentsline {subsubsection}{\numberline {3.2.2}Ленивое хранение через дельты на границах}{16}{subsubsection.3.2.2}%
+\contentsline {subsubsection}{\numberline {3.2.3}Параметризация через $\sqrt {P}$}{16}{subsubsection.3.2.3}%
+\contentsline {subsection}{\numberline {3.3}Механизм аукциона}{16}{subsection.3.3}%
+\contentsline {subsubsection}{\numberline {3.3.1}Условие запуска}{16}{subsubsection.3.3.1}%
+\contentsline {subsubsection}{\numberline {3.3.2}Цена исполнения}{17}{subsubsection.3.3.2}%
+\contentsline {subsubsection}{\numberline {3.3.3}Проход по тикам}{18}{subsubsection.3.3.3}%
+\contentsline {subsubsection}{\numberline {3.3.4}Обратный выкуп}{18}{subsubsection.3.3.4}%
+\contentsline {subsection}{\numberline {3.4}Начисление процентов}{18}{subsection.3.4}%
+\contentsline {subsection}{\numberline {3.5}Аккумулятор потерь}{19}{subsection.3.5}%
+\contentsline {subsubsection}{\numberline {3.5.1}Глобальный аккумулятор}{19}{subsubsection.3.5.1}%
+\contentsline {subsubsection}{\numberline {3.5.2}Граничные значения}{19}{subsubsection.3.5.2}%
+\contentsline {subsubsection}{\numberline {3.5.3}Loss, накопленный внутри диапазона позиции}{20}{subsubsection.3.5.3}%
+\contentsline {subsubsection}{\numberline {3.5.4}Вычисление потерь позиции}{20}{subsubsection.3.5.4}%
+\contentsline {subsection}{\numberline {3.6}Закрытие позиции}{20}{subsection.3.6}%
+\contentsline {subsection}{\numberline {3.7}Оракул цен}{21}{subsection.3.7}%
+\contentsline {section}{\numberline {4}Реализация смарт-контрактов и среды}{22}{section.4}%
+\contentsline {subsection}{\numberline {4.1}Технологический стек}{23}{subsection.4.1}%
+\contentsline {subsection}{\numberline {4.2}Фронтенд}{23}{subsection.4.2}%
+\contentsline {subsection}{\numberline {4.3}Сеть}{24}{subsection.4.3}%
+\contentsline {section}{\numberline {5}Тестирование и экспериментальная оценка}{24}{section.5}%
+\contentsline {section}{Заключение}{27}{figure.caption.9}%
+\contentsline {section}{Список использованных источников}{28}{figure.caption.9}%
+\contentsline {section}{Описание применения генеративной модели}{28}{figure.caption.9}%

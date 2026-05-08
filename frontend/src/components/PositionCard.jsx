@@ -7,7 +7,7 @@ export default function PositionCard({ position }) {
   const colDec = contracts?.collateralDecimals;
   const debtDec = contracts?.debtDecimals;
   const {
-    tokenId, tickLower, tickUpper, liquidity,
+    tokenId, tickLower, tickUpper,
     collateral, debt, accumulatedLoss,
     collateralInterest, debtInterest,
     healthFactor,
@@ -32,10 +32,6 @@ export default function PositionCard({ position }) {
       </div>
 
       <div className={styles.stats}>
-        <div className={styles.stat}>
-          <span className={styles.label}>Liquidity (L)</span>
-          <span className={styles.value}>{liquidity.toString()}</span>
-        </div>
         <div className={styles.stat}>
           <span className={styles.label}>Collateral</span>
           <span className={styles.value}>{fmtUnits(collateral, colDec)}</span>

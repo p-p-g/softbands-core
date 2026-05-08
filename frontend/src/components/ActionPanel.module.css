@@ -54,6 +54,8 @@
   font-size: 12px;
   color: var(--text-secondary);
   font-family: monospace;
+  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .submitBtn {

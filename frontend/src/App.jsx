@@ -67,10 +67,11 @@ export default function App() {
       <ContractProvider>
         <div className={styles.app}>
           <header className={styles.header}>
-            <h1 className={styles.logo}>SoftBands</h1>
-            <span className={styles.subtitle}>Pool</span>
-            <div className={styles.spacer} />
-            <ConnectWallet />
+            <div />
+            <h1 className={styles.logo}>Softband Lending</h1>
+            <div className={styles.headerRight}>
+              <ConnectWallet />
+            </div>
           </header>
           <main className={styles.main}>
             <Dashboard />
