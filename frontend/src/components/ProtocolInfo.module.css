@@ -36,3 +36,12 @@
   font-weight: 600;
   font-family: monospace;
 }
+
+.value a {
+  color: var(--accent, #6aa9ff);
+  text-decoration: none;
+}
+
+.value a:hover {
+  text-decoration: underline;
+}
