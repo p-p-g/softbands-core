@@ -46,8 +46,6 @@ contract SoftbandsPool {
         int24 tickUpper;
         uint128 liquidity;
         uint256 lossGrowthInsideLastX128;
-        uint128 lossOwed;
-        uint128 debtAmount; // debt borrowed at open, owed by user at close
         // Aave-style index snapshots (RAY-scaled, 1e27); ratio of now/open scales obligations on close
         uint128 borrowIndexAtOpen;
         uint128 liquidityIndexAtOpen;
@@ -202,8 +200,6 @@ contract SoftbandsPool {
             tickUpper: tickUpper,
             liquidity: amount,
             lossGrowthInsideLastX128: lossGrowthInsideX128,
-            lossOwed: 0,
-            debtAmount: SafeCast.toUint128(debtBorrowed),
             borrowIndexAtOpen: SafeCast.toUint128(aavePool.getReserveNormalizedVariableDebt(debtToken)),
             liquidityIndexAtOpen: SafeCast.toUint128(aavePool.getReserveNormalizedIncome(collateralToken))
         });
@@ -224,9 +220,7 @@ contract SoftbandsPool {
 
     function closePosition(uint256 tokenId) external lock returns (uint256 collateralReturned, uint128 lossRealized) {
         require(positionNFT.ownerOf(tokenId) == msg.sender, 'NO');
-        uint256 debtPaid;
-        (collateralReturned, lossRealized, debtPaid) = _close(tokenId, msg.sender, true);
-        debtPaid; // silence unused-var warning; PositionClosed event already covers loss
+        (collateralReturned, lossRealized, ) = _close(tokenId, msg.sender, true);
     }
 
     /// @dev Shared close path. Used by `closePosition` (deductLoss=true) and `liquidate` (deductLoss=false).
@@ -245,14 +239,11 @@ contract SoftbandsPool {
         uint256 lossGrowthInsideX128 = ticks.getLossGrowthInside(
             pos.tickLower, pos.tickUpper, _slot0.tick, lossGrowthGlobalX128
         );
-        pos.lossOwed += SafeCast.toUint128(FullMath.mulDiv(
+        lossRealized = SafeCast.toUint128(FullMath.mulDiv(
             lossGrowthInsideX128 - pos.lossGrowthInsideLastX128,
             amount,
             FixedPoint128.Q128
         ));
-        pos.lossGrowthInsideLastX128 = lossGrowthInsideX128;
-
-        lossRealized = pos.lossOwed;
 
         // counterparty owes nominal remaining principal × borrow-index growth since open (Aave-style accrual)
         uint256 nominalDebt = _computeRemainingDebt(
@@ -514,7 +505,7 @@ contract SoftbandsPool {
             pos.liquidity,
             FixedPoint128.Q128
         ));
-        totalLoss = pos.lossOwed + lossAccrued;
+        totalLoss = lossAccrued;
     }
 
     function getPosition(uint256 tokenId) external view returns (PositionInfo memory) {
@@ -557,7 +548,7 @@ contract SoftbandsPool {
             pos.liquidity,
             FixedPoint128.Q128
         );
-        state.accumulatedLoss = uint256(pos.lossOwed) + lossAccrued;
+        state.accumulatedLoss = lossAccrued;
 
         uint256 currentBorrowIdx = aavePool.getReserveNormalizedVariableDebt(debtToken);
         uint256 currentLiqIdx = aavePool.getReserveNormalizedIncome(collateralToken);

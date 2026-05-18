@@ -14,8 +14,6 @@ async function loadPositionData(pool, tokenId) {
     tickLower: Number(pos.tickLower),
     tickUpper: Number(pos.tickUpper),
     liquidity: pos.liquidity,
-    debtAmount: pos.debtAmount,
-    lossOwed: pos.lossOwed,
     collateral: state.collateral,
     debt: state.debt,
     accumulatedLoss: state.accumulatedLoss,
