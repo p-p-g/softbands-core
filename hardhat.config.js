@@ -11,7 +11,7 @@ module.exports = {
         settings: {
           optimizer: {
             enabled: true,
-            runs: 200,
+            runs: 1,
           },
           viaIR: true,
         },
@@ -43,7 +43,6 @@ module.exports = {
       ...(process.env.FORK === "1" && {
         forking: {
           url: process.env.ARBITRUM_RPC_URL || "https://arb-mainnet.g.alchemy.com/v2/_1Vc89VgWt8zgRoT8TV8X",
-          blockNumber: 458632000,
         },
       }),
     },

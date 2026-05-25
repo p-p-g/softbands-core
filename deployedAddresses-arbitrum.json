@@ -1,0 +1,5 @@
+{
+  "network": "arbitrum-one",
+  "chainId": 42161,
+  "oracle": "0x0549aaB1C5Ecb89854F4de3889177875Df2353c5"
+}

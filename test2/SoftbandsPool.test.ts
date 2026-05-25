@@ -259,6 +259,22 @@ describe("SoftbandsPool", function () {
     ).to.be.revertedWith("Insufficient");
   });
 
+  it("dust position close after Aave index advance does not revert (rayMul match)", async function () {
+    // Regression: with the old mulDiv(nominal, currentIdx, openIdx) math, the pool's withdraw
+    // amount was 1 raw higher than Aave's scaled-balance allowed, causing
+    // NotEnoughAvailableUserBalance on dust. Now we store scaledX = rayDiv(amount, idx) at open
+    // and use rayMul(scaled, currentIdx) at close — bit-exact Aave math.
+    const L = 10n ** 6n; // very small position
+    const { tokenId } = await openPos(user1, L);
+
+    // Bump both Aave indices by an odd factor so rayDiv/rayMul rounding can show up.
+    await aave.setIndex(await debt.getAddress(),       true,  RAY + 12345n);
+    await aave.setIndex(await collateral.getAddress(), false, RAY + 67890n);
+
+    await debt.connect(user1).approve(await pool.getAddress(), toWei(1000));
+    await expect(pool.connect(user1).closePosition(tokenId)).to.not.be.reverted;
+  });
+
   it("Loss matches predicted formula when discount is capped at discountMax", async function () {
     const L = toWei(1);
     const { tokenId, tickLower, tickUpper } = await openPos(user1, L);

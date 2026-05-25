@@ -9,6 +9,7 @@ import './libraries/SafeCast.sol';
 import './libraries/LiquidityMath.sol';
 import './libraries/FullMath.sol';
 import './libraries/FixedPoint128.sol';
+import './libraries/WadRayMath.sol';
 import './PositionNFT.sol';
 import './interfaces/IAavePool.sol';
 
@@ -49,6 +50,10 @@ contract SoftbandsPool {
         // Aave-style index snapshots (RAY-scaled, 1e27); ratio of now/open scales obligations on close
         uint128 borrowIndexAtOpen;
         uint128 liquidityIndexAtOpen;
+        // Aave scaledBalance snapshots at open: scaledX = rayDiv(actualX, currentIndex).
+        // At close we use rayMul(scaledX, currentIndex) — bit-exact what Aave computes internally.
+        uint256 scaledDebtAtOpen;
+        uint256 scaledColAtOpen;
     }
 
     // ══════════════════════════════════════════
@@ -195,13 +200,17 @@ contract SoftbandsPool {
 
         _updateTicks(tickLower, tickUpper, int128(amount), _slot0);
 
+        uint256 currentBorrowIdx_ = aavePool.getReserveNormalizedVariableDebt(debtToken);
+        uint256 currentLiqIdx_    = aavePool.getReserveNormalizedIncome(collateralToken);
         positions[tokenId] = PositionInfo({
             tickLower: tickLower,
             tickUpper: tickUpper,
             liquidity: amount,
             lossGrowthInsideLastX128: lossGrowthInsideX128,
             borrowIndexAtOpen: SafeCast.toUint128(aavePool.getReserveNormalizedVariableDebt(debtToken)),
-            liquidityIndexAtOpen: SafeCast.toUint128(aavePool.getReserveNormalizedIncome(collateralToken))
+            liquidityIndexAtOpen: SafeCast.toUint128(aavePool.getReserveNormalizedIncome(collateralToken)),
+            scaledDebtAtOpen: WadRayMath.rayDiv(debtBorrowed,        currentBorrowIdx_),
+            scaledColAtOpen:  WadRayMath.rayDiv(collateralRequired,  currentLiqIdx_)
         });
 
         if (collateralRequired > 0) {
@@ -245,30 +254,36 @@ contract SoftbandsPool {
             FixedPoint128.Q128
         ));
 
-        // counterparty owes nominal remaining principal × borrow-index growth since open (Aave-style accrual)
+        // Aave-aligned debt: full claim = rayMul(scaledDebtAtOpen, currentIdx), then V3-fraction remaining.
         uint256 nominalDebt = _computeRemainingDebt(
             pos.tickLower, pos.tickUpper, amount, _slot0.sqrtPriceX96, _slot0.tick
         );
-        debtToRepay = FullMath.mulDiv(
-            nominalDebt,
-            aavePool.getReserveNormalizedVariableDebt(debtToken),
-            pos.borrowIndexAtOpen
+        uint160 sqrtA = TickMath.getSqrtRatioAtTick(pos.tickLower);
+        uint160 sqrtB = TickMath.getSqrtRatioAtTick(pos.tickUpper);
+        uint256 v3DebtAtOpen = SqrtPriceMath.getAmount1Delta(sqrtA, sqrtB, amount, true);
+        uint256 fullDebt = WadRayMath.rayMul(
+            pos.scaledDebtAtOpen,
+            aavePool.getReserveNormalizedVariableDebt(debtToken)
         );
+        debtToRepay = v3DebtAtOpen == 0
+            ? 0
+            : FullMath.mulDiv(fullDebt, nominalDebt, v3DebtAtOpen);
 
         _updateTicks(pos.tickLower, pos.tickUpper, -int128(amount), _slot0);
 
-        uint160 sqrtA = TickMath.getSqrtRatioAtTick(pos.tickLower);
-        uint160 sqrtB = TickMath.getSqrtRatioAtTick(pos.tickUpper);
         uint256 v3ColAtOpen = SqrtPriceMath.getAmount0Delta(sqrtA, sqrtB, amount, true);
         uint256 v3ColRemaining = _computeCollateralAmount(
             pos.tickLower, pos.tickUpper, amount, _slot0.sqrtPriceX96, _slot0.tick
         );
         uint256 nominalCol = _scaleCol(v3ColAtOpen) - v3ColAtOpen + v3ColRemaining;
-        uint256 fullCollateral = FullMath.mulDiv(
-            nominalCol,
-            aavePool.getReserveNormalizedIncome(collateralToken),
-            pos.liquidityIndexAtOpen
+        uint256 fullColClaim = WadRayMath.rayMul(
+            pos.scaledColAtOpen,
+            aavePool.getReserveNormalizedIncome(collateralToken)
         );
+        uint256 scaledColDenom = _scaleCol(v3ColAtOpen);
+        uint256 fullCollateral = scaledColDenom == 0
+            ? 0
+            : FullMath.mulDiv(fullColClaim, nominalCol, scaledColDenom);
         if (deductLoss) {
             uint256 colPrice = oracle.getPrice(collateralToken);
             uint256 debtPrice = oracle.getPrice(debtToken);
@@ -550,12 +565,18 @@ contract SoftbandsPool {
         );
         state.accumulatedLoss = lossAccrued;
 
-        uint256 currentBorrowIdx = aavePool.getReserveNormalizedVariableDebt(debtToken);
-        uint256 currentLiqIdx = aavePool.getReserveNormalizedIncome(collateralToken);
-        state.debtInterest =
-            FullMath.mulDiv(state.debt, currentBorrowIdx, pos.borrowIndexAtOpen) - state.debt;
-        state.collateralInterest =
-            FullMath.mulDiv(state.collateral, currentLiqIdx, pos.liquidityIndexAtOpen) - state.collateral;
+        uint256 v3DebtAtOpen = SqrtPriceMath.getAmount1Delta(sqrtA, sqrtB, pos.liquidity, true);
+        uint256 fullDebt = WadRayMath.rayMul(pos.scaledDebtAtOpen, aavePool.getReserveNormalizedVariableDebt(debtToken));
+        uint256 fullCol  = WadRayMath.rayMul(pos.scaledColAtOpen,  aavePool.getReserveNormalizedIncome(collateralToken));
+        uint256 debtWithInterest = v3DebtAtOpen == 0
+            ? 0
+            : FullMath.mulDiv(fullDebt, state.debt, v3DebtAtOpen);
+        uint256 scaledColDenom = _scaleCol(v3ColAtOpen);
+        uint256 colWithInterest = scaledColDenom == 0
+            ? 0
+            : FullMath.mulDiv(fullCol, state.collateral, scaledColDenom);
+        state.debtInterest       = debtWithInterest > state.debt       ? debtWithInterest - state.debt       : 0;
+        state.collateralInterest = colWithInterest  > state.collateral ? colWithInterest  - state.collateral : 0;
     }
 
     /// @notice Health factor = realCollateral_inDebt × 1e18 / realDebt_inDebt.

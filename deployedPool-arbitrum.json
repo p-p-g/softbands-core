@@ -1,0 +1,23 @@
+{
+  "network": "arbitrum-one",
+  "chainId": 42161,
+  "pool": "0x45FaD4abf24CA0F56A924578659fD06f80B142bB",
+  "positionNFT": "0x4eE04CF06938981f675ADA7cd4946eAC69f8c854",
+  "oracle": "0x0549aaB1C5Ecb89854F4de3889177875Df2353c5",
+  "aavePool": "0x794a61358D6845594F94dc1DB02A252b5b4814aD",
+  "collateral": "0x2f2a2543B76A4166549F7aaB2e75Bef0aefC5B0f",
+  "debt": "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9",
+  "tickSpacing": 5,
+  "auction": {
+    "gapThreshold": "0",
+    "convexityK": "10000000000000000000",
+    "discountMax": "50000000000000000"
+  },
+  "liquidationThresholdX18": "1050000000000000000",
+  "safeLtvBufferBps": 300,
+  "initialSqrtPriceX96": "2248041229941828229037086628338",
+  "initialTick": 66913,
+  "deployedAt": "2026-05-15T08:01:38.309Z",
+  "deployer": "0x0C2257A97b7b7db672A7859B13aa6a3De3052aEb",
+  "txHash": "0xb746d3095c185b8041d3cf5c6fd1ecdbbff3d1f2ce27dd6bef13a8c6bf12082e"
+}
